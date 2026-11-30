@@ -4215,3 +4215,99 @@ INTERVENTION MENU (next experiments, ranked):
 2. Curriculum freezing — crystallize composition small, then expand entities.
 3. Holdout rotation — memorized lookup decays in value mid-training.
 4. Loss masking on memorizable positions — blunt proof-of-concept.
+
+## BSP — Bonsai self-play integration (2026-11-29 evening session)
+
+**Running**: `bsp1` pid 5556 — 24 epochs × 8 tasks, cycling 8 domains.
+Outputs: `results/selfplay_bonsai/bsp1.jsonl` (per-epoch: valid/solved/
+exported, solve_rate, diversity, model stats), `bsp1.calls.jsonl` (per-call
+live log with epoch tags), `bsp1.sft.jsonl` (distillation pool).
+
+**Server**: llama-server (PrismML fork b7959 CUDA 13.3) on :8399, model
+Ternary Bonsai 2.5 27B Qwen3.8-27B-base, 5.93GB GGUF. If dead, restart cmd
+in shell history (~msg 331 of prior thread). Health: GET /health.
+
+**Tuned generation economics** (all measured, scripts/selfplay_bonsai.py):
+- propose: effort-medium, max_tokens 4608. full-think = 55-70s/call +
+  empty-heavy; no-think = fast but INCOHERENT (validation ~0 — spec/test/
+  reference self-consistency needs some deliberation); medium = coherent
+  ~17s/call. Budget 2560 was too small (33% empty finish=length), 4608 fix.
+- solve: full thinking enabled (correctness benefits), default 6144 cap.
+- Think control: `chat_template_kwargs: {enable_thinking: false}` or
+  `{reasoning_effort: "medium"|"xhigh"}` in the OpenAI-compat body.
+
+**Key integration bugs fixed** (do not regress):
+1. stock prompt paths gated on `engine is not None` — Bonsai is API-backed,
+   fell through to legacy raw-completion prompts = ill-posed (infinite
+   thinking). Fixed by overriding _propose_prompt/_solve_prompt_text in
+   BonsaiCurriculum.
+2. `_assemble_solution` legacy path concatenates prompt+completion —
+   garbage for chat replies. Overridden with chat-mode extraction.
+3. propose loop retry-storms when validation fails — monitor valid=0 epochs.
+
+**Measured baseline** (first epoch, effort-medium): valid=5/8 solved=3
+exported=3 sr=0.6 wall~190s/epoch. Est. full run ~60-90min.
+
+**Strategic frame**: distillation ammunition for a future best-base student;
+solve-rate trajectory = curriculum well-posedness data. Bonsai also =
+architecture-discovery proposer (forge/evolution/eval_pool is ready-made
+jail) — xtal metrics as fitness components is the designed loop, not yet built.
+
+## XTAL scale-program final verdicts (closed this session)
+- v14m256 24k steps: relational NEVER ignited, copy crystallization never
+  completed at halved frequency, trainR reversed 0.94→2.02 late (churn).
+- Patience dead: compositional machinery does not form at scale from
+  passive exposure. Scale subsidizes lookup — forcing function is
+  capacity-relative-infeasibility, and at 359M nothing is infeasible.
+- Intervention menu ranked: #1 architectural bottleneck (model-design
+  principle candidate), #3 holdout rotation (cheap decisive), #2 curriculum
+  freezing, #4 loss masking (blunt POC). None started — GPU now dedicated
+  to llama-server/Bonsai self-play.
+
+## Pending: bonsai server fast-kernel switch
+When bsp1 finishes: kill llama-server, relaunch via `scripts\bonsai_server.ps1`
+(env vars GGML_CUDA_FWHT_MMQ/_GLU, GDN_L8P, ARN_PRE, LLAMA_MTP_PREFILL_LEAN=1 —
+verified compiled into released binaries, documented +25-39% prefill on
+Blackwell). Verify: compare API timings.prompt_per_second before/after on a
+fixed 1-2k prompt. MTP acceptance verified healthy: 94% (17/18 drafts) —
+the earlier 83→92 tok/s reading was load/prefill dilution, not broken drafting.
+5070 decode is memory-bandwidth-bound (672 GB/s); expect ~76-92 tok/s per slot
+under 4-way parallel load, ~4x that aggregate.
+
+## BSP PAUSED (user call) — state for resumption
+- bsp1 killed at 8/24 epochs, 3 sft pairs. llama-server also stopped (GPU now
+  free, 420MiB). Restart server when needed: `powershell scripts\bonsai_server.ps1`
+  (has the fast-kernel env vars — unverified speedup).
+- OPEN BUG: validation collapse — proposals are format-perfect (verified raw
+  output: correct `# Task:`/`def solve`/`# solve(input)` lines per prompt spec)
+  yet 6/8 domains yield 0 valid. ep0 algorithms=5, ep1 math=1 prove the path
+  CAN work. Rejection happens inside propose_tasks validation; driver does not
+  log rejection reasons = the instrumentation gap. NEXT STEP when resumed:
+  patch infinite_curriculum.propose_tasks (or subclass) to record reject
+  reasons per stage (parse/sandbox-exec/triviality/clone/fingerprint), run one
+  epoch of a failing domain (logic), read reasons.
+- Data preserved: results/selfplay_bonsai/bsp1.{jsonl,calls.jsonl,sft.jsonl}
+
+## v15latent FINAL (8000 steps, control-matched to v12qwen) — TMT latent-loss test: FALSIFIED with mechanistic inversion
+
+Hypothesis: latent-prediction aux loss (TMT take: cosine next-embedding
+prediction + variance hinge) selectively taxes lookup-only solutions,
+freeing compositional machinery. RESULT AT WEIGHT 1.0: selectivity INVERTED.
+- xsA memorization slowed 5x (1.23 vs 0.25 final) but never stopped —
+  item-wise lookup needs no coherence, pushes through interference.
+- xsC copy crystallization TOTALLY suppressed (6.83 at ceiling vs 0.69) —
+  machinery nucleation is a cooperative phase transition, cannot assemble
+  under competing gradient pressure.
+- class_gap weaker (0.071 peak vs 0.096); alignAC ~0 (no war — nothing
+  crystallized); xsRH no ignition either way; varh inactive throughout
+  (RMSNorm makes collapse impossible — TMT's hinge is norm-free-recurrence
+  specific, does not transfer to normed transformers).
+LAW: any strong competing loss preferentially kills machinery, because
+machinery is the coherence-dependent process and memorization is not.
+Loss-side uniform pressure is a dead end at any weight (the asymmetry is
+structural, not magnitude). OPEN: whether a SELECTIVE loss (applied only at
+positions where lookup cannot help, e.g. holdout-member positions, or only
+noise positions) could invert the inversion — the selective-targeting
+variant remains testable but the economic logic now predicts failure unless
+targeting is exact. Interventions #1 (architectural bottleneck) and #3
+(holdout rotation) unaffected and remain top of menu.
