@@ -87,7 +87,8 @@ class BonsaiPlayer:
             return False
 
     def chat(self, prompt: str, phase: str = "misc",
-             max_tokens: int | None = None, think: bool = True) -> str:
+             max_tokens: int | None = None, think: bool = True,
+             effort: str | None = None) -> str:
         """Single-turn chat completion. Returns the final answer text
         (content), never the reasoning trace. Empty string on failure.
         think=False disables server-side reasoning (~4x faster; use for
@@ -100,7 +101,9 @@ class BonsaiPlayer:
             "min_p": self.min_p,
             "max_tokens": max_tokens or self.max_tokens,
         }
-        if not think:
+        if effort is not None:
+            body["chat_template_kwargs"] = {"reasoning_effort": effort}
+        elif not think:
             body["chat_template_kwargs"] = {"enable_thinking": False}
         req = urllib.request.Request(
             self.base_url + "/v1/chat/completions",
@@ -134,15 +137,17 @@ class BonsaiPlayer:
 
     def chat_batch(self, prompts: list[str], phase: str = "misc",
                    max_tokens: int | None = None, think: bool = True,
+                   effort: str | None = None,
                    workers: int = 4) -> list[str]:
         """Parallel batch via threads — the server multiplexes slots.
         Falls back to serial for tiny batches."""
         if len(prompts) <= 1:
             return [self.chat(p, phase=phase, max_tokens=max_tokens,
-                              think=think)
+                              think=think, effort=effort)
                     for p in prompts]
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            futs = [ex.submit(self.chat, p, phase, max_tokens, think)
+            futs = [ex.submit(self.chat, p, phase, max_tokens, think,
+                              effort)
                     for p in prompts]
             return [f.result() for f in futs]

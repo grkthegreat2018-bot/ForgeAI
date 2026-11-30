@@ -107,22 +107,25 @@ class BonsaiCurriculum(InfiniteCurriculum):
             for ln in body.strip("\n").split("\n"))
         return f"def {task.solve_name}{sig}:\n{indented}"
 
-    # Proposals are format-following creative writing — deep reasoning
-    # costs 3-5x wall time and empirically doesn't raise validation rate;
-    # solutions keep full thinking (correctness benefits from deliberation).
+    # Proposals need self-consistency across spec/tests/reference — pure
+    # no-think output is incoherent rambling (validation rate collapses to
+    # ~0), full thinking costs 55-70s/call. effort-medium is the measured
+    # middle: coherent output at ~17s/call. Solutions keep full thinking.
     def _generate_batch(self, prompts, min_tokens=0, think_budget=0,
                         close_suffix="", prefill=None, seeds=None):
-        think = self._trace_phase != "propose"
-        mt = 1536 if not think else None
-        return self.player.chat_batch(prompts, phase=self._trace_phase,
-                                      max_tokens=mt, think=think)
+        propose = self._trace_phase == "propose"
+        return self.player.chat_batch(
+            prompts, phase=self._trace_phase,
+            max_tokens=2560 if propose else None,
+            effort="medium" if propose else None)
 
     def _generate(self, prompt, min_tokens=0, think_budget=0,
                   close_suffix="", prefill=None):
-        think = self._trace_phase != "propose"
-        mt = 1536 if not think else None
-        return self.player.chat(prompt, phase=self._trace_phase,
-                                max_tokens=mt, think=think)
+        propose = self._trace_phase == "propose"
+        return self.player.chat(
+            prompt, phase=self._trace_phase,
+            max_tokens=2560 if propose else None,
+            effort="medium" if propose else None)
 
 
 def export_pair(task, code: str) -> dict:
