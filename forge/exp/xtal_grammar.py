@@ -102,6 +102,16 @@ class XtalGrammar:
         self.train_members = [m for m in range(members)
                               if m not in self.holdout_members]
 
+        # emission permutation: logical item ids are remapped through
+        # tok_perm before reaching the model. rotate_items() reshuffles the
+        # item range — the world stays internally consistent but every
+        # input-keyed association (lookup entries AND extraction table)
+        # invalidates at once. Rotation-asymmetry test: lookup re-memorizes
+        # a quadratic pair surface per window, machinery re-learns only the
+        # linear extraction table; class computation itself is invariant.
+        self.tok_perm = torch.arange(self.vocab, dtype=torch.long,
+                                     device=self.device)
+
     # ---- instance-aware token helpers ----
 
     def cls_of(self, tok: int) -> int:
@@ -273,6 +283,19 @@ class XtalGrammar:
             tags.extend(cg)
         return toks[: self.seq_len + 1], tags[: self.seq_len + 1]
 
+    def rotate_items(self):
+        """Reshuffle which token id each logical item emits as. Uses the
+        train RNG so the rotation stream is reproducible/resumable."""
+        perm = torch.randperm(self.n_items,
+                              generator=self._train_rng).to(self.device)
+        newp = self.tok_perm.clone()
+        newp[ITEM0:ITEM0 + self.n_items] = (
+            self.tok_perm[ITEM0:ITEM0 + self.n_items])[perm]
+        self.tok_perm = newp
+
+    def _emit(self, toks):
+        return self.tok_perm[toks]
+
     def gen_batch(self, batch_size: int, heldout: bool = False):
         """Training-stream batch. Returns tokens [B, T+1], tags [B, T+1]."""
         all_toks, all_tags = [], []
@@ -280,7 +303,8 @@ class XtalGrammar:
             t, g = self.gen_seq(self._train_rng, heldout=heldout)
             all_toks.append(t)
             all_tags.append(g)
-        return (torch.tensor(all_toks, dtype=torch.long, device=self.device),
+        return (self._emit(torch.tensor(all_toks, dtype=torch.long,
+                                        device=self.device)),
                 torch.tensor(all_tags, dtype=torch.long, device=self.device))
 
     def gen_eval_batch(self, kind: str, batch_size: int = 64, seed: int = 12345):
@@ -312,7 +336,8 @@ class XtalGrammar:
                 tags.extend(cg)
             all_toks.append(toks[: self.seq_len + 1])
             all_tags.append(tags[: self.seq_len + 1])
-        return (torch.tensor(all_toks, dtype=torch.long, device=self.device),
+        return (self._emit(torch.tensor(all_toks, dtype=torch.long,
+                                        device=self.device)),
                 torch.tensor(all_tags, dtype=torch.long, device=self.device))
 
     # ---- analytic entropy floors (nats) per tag, for excess-loss ----

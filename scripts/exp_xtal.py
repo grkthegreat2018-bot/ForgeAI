@@ -113,6 +113,10 @@ def main():
                          "variance anti-collapse hinge on hidden states")
     ap.add_argument("--latent-w", type=float, default=1.0)
     ap.add_argument("--var-w", type=float, default=1.0)
+    ap.add_argument("--rotate-every", type=int, default=0,
+                    help="reshuffle item-token emission ids every K steps "
+                         "(lookup entries invalidate each window; machinery "
+                         "pays only linear re-extraction) 0=off")
     ap.add_argument("--run", default="baseline")
     args = ap.parse_args()
 
@@ -220,18 +224,48 @@ def main():
         model.load_state_dict(ck["model"])
         opt.load_state_dict(ck["opt"])
         grammar._train_rng.set_state(ck["train_rng"].cpu())
+        if "tok_perm" in ck:
+            grammar.tok_perm = ck["tok_perm"].to(args.device)
+        eval_sets = {k: grammar.gen_eval_batch(k, batch_size=args.eval_batches)
+                     for k in eval_sets}  # rebuilt in the restored world
         start_step = ck["step"] + 1
         tokens_seen0 = ck["tokens_seen"]
         print(f"[xtal] resumed from step {start_step}")
 
+    import threading
+
+    def _cpu_tree(obj):
+        """Deep-copy a state-dict tree to CPU memory (fast PCIe copy)."""
+        if torch.is_tensor(obj):
+            return obj.detach().cpu().clone()
+        if isinstance(obj, dict):
+            return {k: _cpu_tree(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return type(obj)(_cpu_tree(v) for v in obj)
+        return obj
+
+    _ckpt_state = {"thread": None, "last_wait_s": 0.0}
+
     def save_ckpt(step, tokens_seen):
-        torch.save({
-            "model": model.state_dict(),
-            "opt": opt.state_dict(),
+        # synchronous part: PCIe-speed snapshot of live state (~0.3s),
+        # then the multi-GB disk write proceeds off the training thread —
+        # the SMR/USB drive's 10-20s write no longer stalls the GPU.
+        snap = {
+            "model": _cpu_tree(model.state_dict()),
+            "opt": _cpu_tree(opt.state_dict()),
             "train_rng": grammar._train_rng.get_state(),
+            "tok_perm": grammar.tok_perm.cpu(),
             "step": step,
             "tokens_seen": tokens_seen,
-        }, ckpt_path)
+        }
+        if _ckpt_state["thread"] is not None:
+            t0w = time.time()
+            _ckpt_state["thread"].join()
+            _ckpt_state["last_wait_s"] = time.time() - t0w
+        def _write():
+            torch.save(snap, ckpt_path)
+        _ckpt_state["thread"] = threading.Thread(target=_write, daemon=True)
+        _ckpt_state["thread"].start()
 
     curve = open(curve_path, "a")
 
@@ -242,6 +276,7 @@ def main():
         curve.flush()
 
     lt_last = {"ce": 0.0, "latent": 0.0, "varh": 0.0}
+    rot_last = {"step": -1}
     t0 = time.time()
     tokens_seen = tokens_seen0
     model.train()
@@ -251,6 +286,16 @@ def main():
         if args.recruit and step == args.steps // 2:
             grammar.mix = {"A": 0.4, "B": 0.05, "C": 0.2, "R": 0.2, "N": 0.15}
             print(f"[xtal] step {step}: recruitment phase 2 — rule-A enters mix")
+        if (args.rotate_every and step > 0
+                and step % args.rotate_every == 0
+                and step != rot_last["step"]):
+            grammar.rotate_items()
+            eval_sets = {k: grammar.gen_eval_batch(k, batch_size=args.eval_batches)
+                         for k in eval_sets}
+            rot_last["step"] = step
+            curve.write(json.dumps({"kind": "rotate", "step": step,
+                                    "run": args.run}) + "\n")
+            curve.flush()
         toks, tags = grammar.gen_batch(args.batch)
         opt.zero_grad(set_to_none=True)
         if args.gate:
@@ -390,6 +435,8 @@ def main():
         final_RH=round(final.get("RH/ruleR", float("nan")), 4),
         final_N=round(final["N"], 4),
     )
+    if _ckpt_state["thread"] is not None:
+        _ckpt_state["thread"].join()   # flush final async save before exit
     log_result("exp_xtal", **summary)
     print(f"[xtal] done in {dt:.0f}s â€” curve at {curve_path}")
 
