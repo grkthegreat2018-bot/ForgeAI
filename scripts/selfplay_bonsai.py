@@ -116,7 +116,7 @@ class BonsaiCurriculum(InfiniteCurriculum):
         propose = self._trace_phase == "propose"
         return self.player.chat_batch(
             prompts, phase=self._trace_phase,
-            max_tokens=2560 if propose else None,
+            max_tokens=4608 if propose else None,
             effort="medium" if propose else None)
 
     def _generate(self, prompt, min_tokens=0, think_budget=0,
@@ -124,7 +124,7 @@ class BonsaiCurriculum(InfiniteCurriculum):
         propose = self._trace_phase == "propose"
         return self.player.chat(
             prompt, phase=self._trace_phase,
-            max_tokens=2560 if propose else None,
+            max_tokens=4608 if propose else None,
             effort="medium" if propose else None)
 
 
