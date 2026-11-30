@@ -107,6 +107,12 @@ def main():
                     help="resume from results/xtal/<run>.ckpt.pt if present")
     ap.add_argument("--mix", type=str, default="",
                     help="custom chunk mix, e.g. 'A:0.4,B:0.05,C:0.1,R:0.35,N:0.1' — overrides presets")
+    ap.add_argument("--latent", action="store_true",
+                    help="TMT-inspired latent-prediction aux loss: predict next "
+                         "token's input embedding (cosine, stop-grad target) + "
+                         "variance anti-collapse hinge on hidden states")
+    ap.add_argument("--latent-w", type=float, default=1.0)
+    ap.add_argument("--var-w", type=float, default=1.0)
     ap.add_argument("--run", default="baseline")
     args = ap.parse_args()
 
@@ -132,15 +138,28 @@ def main():
     model = build_model(args, vocab=grammar.vocab)
     if args.arch == "qwen":
         class _Ad(torch.nn.Module):
-            def __init__(self, m):
+            def __init__(self, m, latent=False):
                 super().__init__()
                 self.base = m
                 self.embed = m.model.embed_tokens
+                self.latent_mode = latent
+                if latent:
+                    d = m.config.hidden_size
+                    self.latent_head = torch.nn.Sequential(
+                        torch.nn.Linear(d, d), torch.nn.SiLU(),
+                        torch.nn.Linear(d, d)).to(device=args.device)
             def forward(self, x):
+                if self.latent_mode:
+                    hidden = self.base.model(x).last_hidden_state
+                    logits = self.base.lm_head(hidden)
+                    return (logits, hidden)
                 return (self.base(x).logits,)
-        model = _Ad(model)
+        model = _Ad(model, latent=args.latent)
         if getattr(args, "compile", True) and not getattr(args, "no_compile", False):
-            model.base = torch.compile(model.base)
+            if args.latent:
+                model.base.model = torch.compile(model.base.model)
+            else:
+                model.base = torch.compile(model.base)
     if args.mem > 0:
         V = grammar.vocab
         K = args.mem
@@ -222,6 +241,7 @@ def main():
         curve.write(json.dumps(rec) + "\n")
         curve.flush()
 
+    lt_last = {"ce": 0.0, "latent": 0.0, "varh": 0.0}
     t0 = time.time()
     tokens_seen = tokens_seen0
     model.train()
@@ -281,7 +301,32 @@ def main():
         else:
             if args.arch == "qwen":
                 with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-                    loss = batch_loss(model, toks, tags)
+                    if args.latent:
+                        out = model(toks[:, :-1])
+                        logits, hidden = out[0], out[1]
+                        ce = torch.nn.functional.cross_entropy(
+                            logits.reshape(-1, logits.size(-1)).float(),
+                            toks[:, 1:].reshape(-1))
+                        # TMT take: next-token embedding prediction, but
+                        # cosine-normalized (raw MSE is ~1e-4x CE at init —
+                        # pressure would be zero exactly when crystallization
+                        # dynamics are decided). Target is stop-grad (JEPA).
+                        tgt = model.embed(toks[:, 1:]).detach().float()
+                        pred = model.latent_head(hidden.float())
+                        pred_n = pred / pred.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+                        tgt_n = tgt / tgt.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+                        latent = (1.0 - (pred_n * tgt_n).sum(-1)).mean()
+                        h = hidden.float().reshape(-1, hidden.size(-1))
+                        varc = h.var(dim=0, unbiased=False)
+                        varh = torch.clamp(1.0 - torch.sqrt(varc + 1e-4),
+                                           min=0.0).mean()
+                        loss = (ce + args.latent_w * latent
+                                + args.var_w * varh)
+                        lt_last["ce"] = float(ce.detach())
+                        lt_last["latent"] = float(latent.detach())
+                        lt_last["varh"] = float(varh.detach())
+                    else:
+                        loss = batch_loss(model, toks, tags)
             else:
                 loss = batch_loss(model, toks, tags)
             loss.backward()
@@ -299,6 +344,10 @@ def main():
             else:
                 res = eval_fixed_batches(model, eval_sets)
             rec = {"kind": "eval", "train_loss": float(loss.detach())}
+            if args.latent:
+                rec["lt/ce"] = round(lt_last["ce"], 4)
+                rec["lt/latent"] = round(lt_last["latent"], 4)
+                rec["lt/varh"] = round(lt_last["varh"], 4)
             for k, v in res.items():
                 rec[f"eval/{k}"] = round(v, 4)
             # excess loss above analytic floor for the governed tags
