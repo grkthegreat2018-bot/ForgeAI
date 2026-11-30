@@ -107,13 +107,22 @@ class BonsaiCurriculum(InfiniteCurriculum):
             for ln in body.strip("\n").split("\n"))
         return f"def {task.solve_name}{sig}:\n{indented}"
 
+    # Proposals are format-following creative writing — deep reasoning
+    # costs 3-5x wall time and empirically doesn't raise validation rate;
+    # solutions keep full thinking (correctness benefits from deliberation).
     def _generate_batch(self, prompts, min_tokens=0, think_budget=0,
                         close_suffix="", prefill=None, seeds=None):
-        return self.player.chat_batch(prompts, phase=self._trace_phase)
+        think = self._trace_phase != "propose"
+        mt = 1536 if not think else None
+        return self.player.chat_batch(prompts, phase=self._trace_phase,
+                                      max_tokens=mt, think=think)
 
     def _generate(self, prompt, min_tokens=0, think_budget=0,
                   close_suffix="", prefill=None):
-        return self.player.chat(prompt, phase=self._trace_phase)
+        think = self._trace_phase != "propose"
+        mt = 1536 if not think else None
+        return self.player.chat(prompt, phase=self._trace_phase,
+                                max_tokens=mt, think=think)
 
 
 def export_pair(task, code: str) -> dict:
@@ -149,6 +158,7 @@ def main():
 
     player = BonsaiPlayer(base_url=f"http://127.0.0.1:{args.port}",
                           max_tokens=args.max_tokens)
+    player.live_log = calls_path
     if not player.healthy():
         print(f"[bsp] ERROR: no Bonsai server on :{args.port} — start "
               f"llama-server first")
@@ -162,11 +172,11 @@ def main():
           f"tasks/epoch={args.tasks_per_epoch}")
 
     log_f = open(log_path, "a", encoding="utf-8")
-    calls_f = open(calls_path, "a", encoding="utf-8")
     sft_f = open(sft_path, "a", encoding="utf-8")
 
     for epoch in range(args.epochs):
         t0 = time.time()
+        player.epoch_tag = epoch
         mark = len(player.stats.calls)
         domain = domains[epoch % len(domains)]
 
@@ -193,14 +203,6 @@ def main():
                                     + "\n")
                         exported += 1
             sft_f.flush()
-
-        # per-generation raw records for this epoch
-        new_calls = player.stats.calls[mark:]
-        for c in new_calls:
-            c2 = dict(c)
-            c2["epoch"] = epoch
-            calls_f.write(json.dumps(c2) + "\n")
-        calls_f.flush()
 
         model_stats = player.stats.summary(since=mark)
         st = curriculum.stats

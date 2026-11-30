@@ -75,6 +75,8 @@ class BonsaiPlayer:
         self.min_p = min_p
         self.timeout_s = timeout_s
         self.stats = BonsaiStats()
+        self.live_log = None  # optional path: append each call record as it happens
+        self.epoch_tag = None  # optional int stamped into live-log records
 
     def healthy(self) -> bool:
         try:
@@ -85,9 +87,11 @@ class BonsaiPlayer:
             return False
 
     def chat(self, prompt: str, phase: str = "misc",
-             max_tokens: int | None = None) -> str:
+             max_tokens: int | None = None, think: bool = True) -> str:
         """Single-turn chat completion. Returns the final answer text
-        (content), never the reasoning trace. Empty string on failure."""
+        (content), never the reasoning trace. Empty string on failure.
+        think=False disables server-side reasoning (~4x faster; use for
+        format-following generations that don't need deliberation)."""
         body = {
             "messages": [{"role": "user", "content": prompt}],
             "temperature": self.temperature,
@@ -96,6 +100,8 @@ class BonsaiPlayer:
             "min_p": self.min_p,
             "max_tokens": max_tokens or self.max_tokens,
         }
+        if not think:
+            body["chat_template_kwargs"] = {"enable_thinking": False}
         req = urllib.request.Request(
             self.base_url + "/v1/chat/completions",
             data=json.dumps(body).encode(),
@@ -115,18 +121,28 @@ class BonsaiPlayer:
         self.stats.record(phase, dt, usage,
                           choice.get("finish_reason", "?"),
                           not content.strip())
+        if self.live_log:
+            try:
+                rec = dict(self.stats.calls[-1])
+                if self.epoch_tag is not None:
+                    rec["epoch"] = self.epoch_tag
+                with open(self.live_log, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(rec) + "\n")
+            except OSError:
+                pass
         return content
 
     def chat_batch(self, prompts: list[str], phase: str = "misc",
-                   max_tokens: int | None = None,
+                   max_tokens: int | None = None, think: bool = True,
                    workers: int = 4) -> list[str]:
         """Parallel batch via threads — the server multiplexes slots.
         Falls back to serial for tiny batches."""
         if len(prompts) <= 1:
-            return [self.chat(p, phase=phase, max_tokens=max_tokens)
+            return [self.chat(p, phase=phase, max_tokens=max_tokens,
+                              think=think)
                     for p in prompts]
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            futs = [ex.submit(self.chat, p, phase, max_tokens)
+            futs = [ex.submit(self.chat, p, phase, max_tokens, think)
                     for p in prompts]
             return [f.result() for f in futs]
