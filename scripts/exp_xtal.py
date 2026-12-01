@@ -113,6 +113,10 @@ def main():
                          "variance anti-collapse hinge on hidden states")
     ap.add_argument("--latent-w", type=float, default=1.0)
     ap.add_argument("--var-w", type=float, default=1.0)
+    ap.add_argument("--rotate-start", type=int, default=0,
+                    help="only begin rotation at this step (0=from start) — "
+                         "survivability design: crystallize in a stable world, "
+                         "then churn")
     ap.add_argument("--rotate-every", type=int, default=0,
                     help="reshuffle item-token emission ids every K steps "
                          "(lookup entries invalidate each window; machinery "
@@ -287,6 +291,7 @@ def main():
             grammar.mix = {"A": 0.4, "B": 0.05, "C": 0.2, "R": 0.2, "N": 0.15}
             print(f"[xtal] step {step}: recruitment phase 2 — rule-A enters mix")
         if (args.rotate_every and step > 0
+                and step >= args.rotate_start
                 and step % args.rotate_every == 0
                 and step != rot_last["step"]):
             grammar.rotate_items()
