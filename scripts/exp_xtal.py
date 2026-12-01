@@ -39,7 +39,8 @@ def build_model(args, vocab=None):
     if getattr(args, "arch", "tiny") == "qwen":
         from transformers import Qwen2Config, Qwen2ForCausalLM
         cfg = Qwen2Config(vocab_size=vocab or VOCAB, hidden_size=896,
-                          intermediate_size=4864, num_hidden_layers=24,
+                          intermediate_size=getattr(args, "mlp_width", 4864),
+                          num_hidden_layers=24,
                           num_attention_heads=14, num_key_value_heads=2,
                           max_position_embeddings=512)
         model = Qwen2ForCausalLM(cfg)
@@ -121,6 +122,10 @@ def main():
                     help="reshuffle item-token emission ids every K steps "
                          "(lookup entries invalidate each window; machinery "
                          "pays only linear re-extraction) 0=off")
+    ap.add_argument("--mlp-width", type=int, default=4864,
+                    help="qwen intermediate_size — MLP narrowing tests "
+                         "capacity allocation (FFN=key-value memory store "
+                         "per Geva et al.; attention does routing/compute)")
     ap.add_argument("--run", default="baseline")
     args = ap.parse_args()
 
