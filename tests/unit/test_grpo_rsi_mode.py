@@ -7,6 +7,7 @@ Verifies:
   4. CLI arg --training-mode is wired correctly
 """
 
+import os
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -1078,3 +1079,231 @@ class TestFrontierRequeue:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "--tb=short"])
+
+
+class TestGRPOGroupBuilding:
+    def test_groups_use_rendered_solve_prompt_and_dedupe_shared_rollouts(self):
+        from forge.self_play.infinite_loop import _build_grpo_groups
+        group = {
+            "task_description": "bare task",
+            "solve_prompt": "RENDERED SOLVE PROMPT",
+            "group_completions": ["good", "bad"],
+            "group_rewards": [1.0, 0.0],
+            "reward": 1.0,
+        }
+        duplicate = dict(group)
+        prompts, completions, rewards = _build_grpo_groups(
+            [group, duplicate], concise_bonus=0.0)
+        assert prompts == ["RENDERED SOLVE PROMPT"]
+        assert completions == [["good", "bad"]]
+        assert rewards == [[1.0, 0.0]]
+
+    def test_groups_fall_back_to_description_only_for_legacy_rows(self):
+        from forge.self_play.infinite_loop import _build_grpo_groups
+        row = {"task_description": "legacy", "group_completions": ["a", "b"],
+               "group_rewards": [1.0, 0.0]}
+        prompts, _, _ = _build_grpo_groups([row], concise_bonus=0.0)
+        assert prompts == ["legacy"]
+
+
+class TestExternalPoolMetadata:
+    def test_row_domain_and_difficulty_are_preserved(self, tmp_path):
+        import json
+        from forge.self_play.infinite_curriculum import InfiniteCurriculum
+        pool = [{
+            "name": "solve", "code": "def solve(n):\n    return n",
+            "desc": "identity task", "signature": "(n: int)",
+            "tests": [{"args": "1", "expected": "1"},
+                      {"args": "2", "expected": "2"}],
+            "key": "k1", "domain": "strings", "difficulty": "hard",
+        }]
+        pool_path = tmp_path / "pool.json"
+        pool_path.write_text(json.dumps(pool), encoding="utf-8")
+        cur = InfiniteCurriculum(model=None, tokenizer=None, device="cpu",
+                                 task_queue_dir=str(tmp_path / "queue"))
+        tasks = cur.external_propose_tasks(
+            1, str(pool_path), domain="algorithms", difficulty="easy")
+        assert len(tasks) == 1
+        assert tasks[0].domain == "strings"
+        assert tasks[0].difficulty == "hard"
+
+class TestGRPOSpecificHelpers:
+    def test_checkpoint_tokenizer_prefers_meta_sidecar(self, tmp_path):
+        import json
+        from forge.self_play.infinite_loop import _checkpoint_tokenizer_path
+        tok = tmp_path / "tok"
+        tok.mkdir()
+        (tok / "tokenizer.json").write_text("{}", encoding="utf-8")
+        ckpt = tmp_path / "model.safetensors"
+        ckpt.write_bytes(b"x")
+        (tmp_path / "model.safetensors.meta.json").write_text(
+            json.dumps({"tokenizer_path": str(tok)}), encoding="utf-8")
+        assert _checkpoint_tokenizer_path(str(ckpt)) == str(tok)
+
+    def test_checkpoint_tokenizer_prefers_checkpoint_dir_tokenizer(self, tmp_path):
+        from forge.self_play.infinite_loop import _checkpoint_tokenizer_path
+        ckpt_dir = tmp_path / "hfckpt"
+        ckpt_dir.mkdir()
+        (ckpt_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+        assert _checkpoint_tokenizer_path(str(ckpt_dir)) == str(ckpt_dir)
+
+
+class TestGRPOInterruptHygiene:
+    def test_stop_requested_grpo_writes_no_orphan_candidate(self):
+        """A stopped GRPO epoch is never evaluated, so writing its partial
+        weights only orphans a multi-GB artifact on the scratch volume."""
+        loop = InfiniteSelfPlayLoop(
+            "fake.ckpt", LoopConfig(training_mode="grpo",
+                                    grpo_min_trajectories=2,
+                                    grpo_max_steps=1))
+        loop._trajectories = [
+            {"task_description": "t1", "solution_code": "s1", "reward": 1.0,
+             "domain": "math"},
+            {"task_description": "t2", "solution_code": "s2", "reward": 0.0,
+             "domain": "math"},
+        ]
+        loop._status_writer = MagicMock()
+        loop._status_writer.stop_requested.return_value = True
+
+        with (
+            patch("forge.config.get_config") as mock_cfg,
+            patch("forge.model_loader.ModelLoader.build_model_fast") as mock_build,
+            patch("forge.training.bitnet_lora.add_lora_adapters") as mock_lora,
+            patch("forge.training.bitnet_lora.merge_lora_adapters") as mock_merge,
+            patch("forge.self_play.grpo_trainer.GRPOTrainer") as mock_trainer_cls,
+            patch("research.tokenizer_cache.get_tokenizer"),
+            patch("forge.checkpoint_io.save_training_checkpoint") as mock_save,
+        ):
+            mock_cfg.return_value = MagicMock()
+            mock_build.return_value = MagicMock()
+            import torch as _t
+            mock_lora.return_value = (4, [_t.nn.Parameter(_t.zeros(1))])
+            mock_merge.return_value = 4
+            mock_trainer = MagicMock()
+            mock_trainer_cls.return_value = mock_trainer
+
+            result = loop._grpo_train(epoch=1)
+
+        assert result == ""
+        mock_trainer.train_step.assert_not_called()
+        mock_save.assert_not_called()
+        mock_merge.assert_not_called()
+
+
+class TestGRPOGroupFiltering:
+    def test_partition_drops_every_dead_group_regression(self):
+        """If ALL groups are dead the filtered lists must become empty —
+        the old inline filter only reassigned when at least one live group
+        existed, so an all-dead epoch still burned behavior-logprob passes."""
+        from forge.self_play.infinite_loop import _partition_live_grpo_groups
+        out = _partition_live_grpo_groups(
+            ["p1", "p2"], [["a", "b"], ["c", "d"]],
+            [[0.4, 0.4], [0.7, 0.7]], sign_advantage=True)
+        assert out == ([], [], [])
+
+    def test_partition_sign_advantage_binary_semantics(self):
+        from forge.self_play.infinite_loop import _partition_live_grpo_groups
+        prompts = ["pass", "fail", "soft"]
+        comps = [["a", "b"]] * 3
+        rews = [[1.0, 1.0], [0.0, 0.0], [0.5, 0.5]]
+        p, _, _ = _partition_live_grpo_groups(
+            prompts, comps, rews, sign_advantage=True)
+        assert p == ["pass", "fail"]
+        p, _, _ = _partition_live_grpo_groups(
+            prompts, comps, rews, sign_advantage=False)
+        assert p == []
+
+
+class TestExGRPOReplayPersistence:
+    def test_roundtrip_recomputes_values_and_preserves_entries(self, tmp_path):
+        from forge.self_play.grpo_trainer import ExGRPOReplayBuffer
+        path = tmp_path / "replay.json"
+        buf = ExGRPOReplayBuffer(capacity=4)
+        buf.add("prompt-correct", ["good", "bad"], [1.0, 0.0], 0.7)
+        buf.add("prompt-wrong", ["bad1", "bad2"], [0.0, 0.0], 0.9)
+        buf.save(path)
+
+        loaded = ExGRPOReplayBuffer.load(path, capacity=4)
+        assert len(loaded) == 2
+        by_prompt = {e["prompt"]: e for e in loaded.entries}
+        assert by_prompt["prompt-correct"]["value"] == pytest.approx(0.7)
+        assert by_prompt["prompt-correct"]["correctness"] == 1.0
+        assert by_prompt["prompt-wrong"]["value"] == 0.0
+        assert by_prompt["prompt-wrong"]["correctness"] == 0.0
+        assert not list(tmp_path.glob("*.tmp"))
+
+    def test_load_skips_malformed_entries_and_enforces_capacity(self, tmp_path):
+        import json
+        from forge.self_play.grpo_trainer import ExGRPOReplayBuffer
+        path = tmp_path / "replay.json"
+        rows = []
+        for i in range(5):
+            rows.append({"prompt": f"p{i}", "completions": ["a", "b"],
+                         "rewards": [1.0, 0.0], "entropy": float(i)})
+        rows.append({"prompt": "bad", "completions": ["a"],
+                     "rewards": [1.0], "entropy": 100.0})
+        path.write_text(json.dumps({
+            "schema": "exgrpo_replay_v1", "capacity": 3, "entries": rows}),
+            encoding="utf-8")
+        loaded = ExGRPOReplayBuffer.load(path, capacity=3)
+        assert len(loaded) == 3
+        assert {e["prompt"] for e in loaded.entries} == {"p2", "p3", "p4"}
+
+    def test_loop_default_replay_path_is_checkpoint_scoped(self, tmp_path):
+        loop = InfiniteSelfPlayLoop(
+            "fake.ckpt", LoopConfig(config_name="spark x26/1p7b",
+                                    checkpoint_dir=str(tmp_path)))
+        path = loop._exgrpo_replay_file()
+        assert os.path.dirname(path) == str(tmp_path)
+        assert "spark_x26_1p7b" in os.path.basename(path)
+
+
+class TestFrozenCodingEvalHelpers:
+    def test_frozen_pool_loader_accepts_canonical_and_native_rows(self, tmp_path):
+        import json
+        from forge.self_play.infinite_loop import _load_frozen_eval_tasks
+        rows = [
+            {"name": "solve", "desc": "string task", "signature": "(s: str)",
+             "code": "def solve(s):\n    return s", "key": "canonical",
+             "tests": [{"args": "'aabbcc'", "expected": "'aabbcc'"},
+                       {"args": "''", "expected": "''"}]},
+            {"name": "solve2", "desc": "native task", "signature": "(xs: list)",
+             "code": "def solve2(xs):\n    return xs", "key": "native",
+             "tests": [{"args": [[1, 2]], "expected": [1, 2]},
+                       {"args": [[]], "expected": []}]},
+            {"name": "solve0", "desc": "zero arg task", "signature": "()",
+             "code": "def solve0():\n    return 1", "key": "zero",
+             "tests": [{"args": "", "expected": "1"},
+                       {"args": "", "expected": "1"}]},
+            {"name": "", "desc": "bad", "tests": []},
+        ]
+        pool = tmp_path / "pool.json"
+        pool.write_text(json.dumps(rows), encoding="utf-8")
+        tasks, skipped = _load_frozen_eval_tasks(str(pool))
+        assert skipped == 1
+        assert len(tasks) == 3
+        assert tasks[0].test_cases[0]["args"] == ("aabbcc",)
+        assert tasks[0].test_cases[0]["expected"] == "aabbcc"
+        assert tasks[1].test_cases[0]["args"] == ([1, 2],)
+        assert tasks[1].domain == "math"  # fallback metadata
+        assert tasks[1].validated is True
+        assert tasks[2].test_cases[0]["args"] == ()
+        assert tasks[2].test_cases[0]["expected"] == 1
+
+    def test_coding_eval_cache_key_tracks_pool_and_generation_config(self, tmp_path):
+        import json
+        from forge.self_play.infinite_loop import _coding_eval_cache_key
+        pool = tmp_path / "pool.json"
+        pool.write_text(json.dumps([{"x": 1}]), encoding="utf-8")
+        ckpt = tmp_path / "ckpt.safetensors"
+        ckpt.write_bytes(b"weights")
+        cfg = LoopConfig(coding_eval_pool=str(pool), coding_eval_samples=4,
+                         temperature=0.7, top_k=80, top_p=0.95,
+                         config_name="spark")
+        k1 = _coding_eval_cache_key(str(ckpt), str(pool), cfg)
+        assert _coding_eval_cache_key(str(ckpt), str(pool), cfg) == k1
+        pool.write_text(json.dumps([{"x": 2}]), encoding="utf-8")
+        assert _coding_eval_cache_key(str(ckpt), str(pool), cfg) != k1
+        pool.write_text(json.dumps([{"x": 1}]), encoding="utf-8")
+        cfg.coding_eval_samples = 2
+        assert _coding_eval_cache_key(str(ckpt), str(pool), cfg) != k1

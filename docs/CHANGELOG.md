@@ -1,4 +1,11 @@
 
+#### RSI full-loop stabilization - Bonsai teacher bank, frozen coding gate, resumable GRPO (2026-12-01)
+
+- **Bonsai teacher pipeline**: `selfplay_bonsai.py` now owns llama-server lifecycle, cooperative `<run>.STOP`, propose-only bank building, resumable solve-only batches, solver-keyed attempt logs, and external-pool export. Chat/API completions are parsed as replies instead of concatenated with few-shot stubs; string-valued verify args are safely repr-escaped. Fixed-harness control: medium reasoning + 3072 solver tokens solved 37/50 banked tasks.
+- **Student GRPO loop**: external train/eval pools are disjoint (`bonsai_task_pool_train.json` vs frozen `bonsai_task_pool_eval.json`); `_coding_evaluate` replaces the misleading chat/QA fast_eval gate for coding RSI with paired pass-rate comparison. Correctness-only all-pass groups are dropped, dead-sample filtering applies unconditionally, ExGRPO replay persists atomically, and STOP-requested training exits without writing orphan candidates.
+- **Loop durability**: checkpoint sidecars move/archive/delete atomically with candidates, base-eval caching avoids redundant passes, directory checkpoints can weight-swap through `model.safetensors`, and archive rotation bounds demoted artifacts. `--checkpoint-dir`/`--staging-dir` separate durable promotion from fast scratch.
+- **Evolution proposer correctness**: canonical proposer-base resolution lives in `proposer_base.py`; LoRA hones require Forge conversion metadata instead of silently targeting raw HF layouts. SFT export attributes child rows to the actual evaluated parent, rejects cross-target collisions, and validity-DPO rows export beside positive SFT rows; explicit per-row rewards are mean-normalized per training file/tag.
+- **Validation**: 238 focused RSI/curriculum/evolution tests pass; full unit suite was run before commit.
 #### EXP-XTAL — rule crystallization testbed: memorization vs. machinery (2026-11-26)
 
 - **New harness**: orge/exp/xtal_grammar.py + xtal_probe.py — synthetic

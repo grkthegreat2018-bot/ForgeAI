@@ -777,6 +777,14 @@ def _load_state_dict_on_device(checkpoint_path, device, dtype=torch.bfloat16):
     exactly for free, so native-dtype tensors are both safer and cheaper
     (the cast also doubled the transient GPU footprint).
     """
+    # Directory checkpoints (HF-style) carry their weights in
+    # model.safetensors inside — resolve so weight-swap works for them
+    # too (previously raised, forcing a full 45-50s engine reload on
+    # every demoted epoch).
+    if os.path.isdir(checkpoint_path):
+        inner = os.path.join(checkpoint_path, "model.safetensors")
+        if os.path.exists(inner):
+            checkpoint_path = inner
     state = load_checkpoint(checkpoint_path, map_location=device)
     return {k: v for k, v in state.items() if hasattr(v, 'to')}
 

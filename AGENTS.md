@@ -1286,7 +1286,17 @@ Production code: `forge/` (was `research/`, migrated commit f1a7542)
   `task_done` carries bounded `preview` (model output ≤200 chars) +
   `expected` (≤80); flux mode pushes `flux_cells/journal/knn/epi/mb` +
   `flux_channels` hedge weights into status.json for the FLUX memory card. RSI data path
-  (anti-overthinking): `_assemble_solution` AST-cleans every reply
+  2026-12 RSI stabilization: external Bonsai teacher pools use
+  `selfplay_bonsai.py` propose -> solve -> export-pool and remain split
+  train/eval; student GRPO uses `_coding_evaluate` on the frozen eval pool
+  rather than chat/QA fast_eval. Correctness-only all-pass GRPO groups are
+  dropped, dead-sample filtering applies unconditionally, ExGRPO replay
+  persists atomically, and STOP-requested GRPO exits without orphan
+  candidates. Checkpoint sidecars move/archive/delete with candidates;
+  durable promotions belong in `checkpoint_dir`, fast candidate scratch in
+  `staging_dir`. Evolution proposer LoRA hones must resolve a Forge-native
+  base through `forge/evolution/proposer_base.py` (never silently raw HF)
+  and SFT rows must be attributed to the actual evaluated parent.  (anti-overthinking): `_assemble_solution` AST-cleans every reply
   (comments + docstrings stripped — model musing can't leak into SFT/GRPO
   data); export ships up to `--export-per-task` (default 2) DISTINCT
   passing attempts per task, shortest-first, and mixes

@@ -13,6 +13,7 @@ self-play observability the user asked for.
 from __future__ import annotations
 
 import json
+import threading
 import time
 import urllib.request
 import urllib.error
@@ -25,9 +26,10 @@ class BonsaiStats:
     calls: list[dict] = field(default_factory=list)
 
     def record(self, phase: str, latency_s: float, usage: dict,
-               finish: str, empty: bool) -> None:
+               finish: str, empty: bool, timings: dict | None = None) -> None:
         ct = usage.get("completion_tokens", 0)
         pt = usage.get("prompt_tokens", 0)
+        timings = timings or {}
         self.calls.append({
             "phase": phase,
             "latency_s": round(latency_s, 2),
@@ -36,6 +38,12 @@ class BonsaiStats:
             "tok_s": round(ct / max(latency_s, 1e-6), 1),
             "finish": finish,
             "empty": empty,
+            "cache_n": timings.get("cache_n", 0),
+            "uncached_prompt_n": timings.get("prompt_n", 0),
+            "server_prompt_tok_s": round(timings.get("prompt_per_second", 0.0), 1),
+            "server_decode_tok_s": round(timings.get("predicted_per_second", 0.0), 1),
+            "draft_n": timings.get("draft_n", 0),
+            "draft_n_accepted": timings.get("draft_n_accepted", 0),
             "ts": round(time.time(), 1),
         })
 
@@ -46,6 +54,9 @@ class BonsaiStats:
             return {"calls": 0}
         toks = sum(c["completion_tokens"] for c in window)
         secs = sum(c["latency_s"] for c in window)
+        draft_n = sum(c.get("draft_n", 0) for c in window)
+        cached = sum(c.get("cache_n", 0) for c in window)
+        uncached = sum(c.get("uncached_prompt_n", 0) for c in window)
         return {
             "calls": len(window),
             "completion_tokens": toks,
@@ -57,6 +68,10 @@ class BonsaiStats:
             "length_finish_rate": round(
                 sum(c["finish"] == "length" for c in window)
                 / len(window), 3),
+            "cache_hit_rate": round(cached / max(cached + uncached, 1), 3),
+            "draft_accept_rate": round(
+                sum(c.get("draft_n_accepted", 0) for c in window)
+                / max(draft_n, 1), 3),
         }
 
 
@@ -76,7 +91,9 @@ class BonsaiPlayer:
         self.timeout_s = timeout_s
         self.stats = BonsaiStats()
         self.live_log = None  # optional path: append each call record as it happens
+        self.log_content = False  # include final answer text in live-log records
         self.epoch_tag = None  # optional int stamped into live-log records
+        self._log_lock = threading.Lock()
 
     def healthy(self) -> bool:
         try:
@@ -123,14 +140,18 @@ class BonsaiPlayer:
         usage = resp.get("usage", {})
         self.stats.record(phase, dt, usage,
                           choice.get("finish_reason", "?"),
-                          not content.strip())
+                          not content.strip(),
+                          timings=resp.get("timings", {}))
         if self.live_log:
             try:
                 rec = dict(self.stats.calls[-1])
                 if self.epoch_tag is not None:
                     rec["epoch"] = self.epoch_tag
-                with open(self.live_log, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(rec) + "\n")
+                if self.log_content:
+                    rec["content"] = content
+                with self._log_lock:
+                    with open(self.live_log, "a", encoding="utf-8") as f:
+                        f.write(json.dumps(rec) + "\n")
             except OSError:
                 pass
         return content

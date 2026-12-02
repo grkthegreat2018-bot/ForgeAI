@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import shutil
 import subprocess
 import sys
@@ -37,6 +38,31 @@ _HF_FILES = (
     "tokenizer_config.json", "vocab.json", "merges.txt",
     "special_tokens_map.json", "added_tokens.json",
 )
+
+
+def _normalized_reward_rows(rows: list[dict]) -> list[dict]:
+    """Return row copies with explicit rewards scaled to mean 1.
+
+    Policy: normalize within each training file being written (the whole
+    verified-row file in merge mode, or one tag's file in LoRA mode), over
+    rows that explicitly carry ``reward``. Rows without ``reward`` are left
+    absent so sft_train keeps its legacy default of 1.0. A single explicit
+    reward is passed through unchanged: mean-normalizing one sample would
+    erase the only magnitude signal instead of preserving a relative weight.
+    Non-positive/non-finite means are left untouched rather than inventing
+    a sign flip or scale explosion for malformed legacy data.
+    """
+    out = [dict(r) for r in rows]
+    vals = [float(r["reward"]) for r in out if "reward" in r]
+    if len(vals) < 2:
+        return out
+    mean = sum(vals) / len(vals)
+    if not math.isfinite(mean) or mean <= 1e-12:
+        return out
+    for r in out:
+        if "reward" in r:
+            r["reward"] = float(r["reward"]) / mean
+    return out
 
 
 def _assemble_hf_dir(ckpt: Path, base_dir: Path, out: Path) -> Path:
@@ -172,17 +198,12 @@ _LORA_TARGETS = {
 
 
 def _default_proposer_base() -> str:
-    """Same resolution as LLMProposer._model_id: the LFM3 Claude-Code
-    finetune (_fq forge_quant first, then the fp16 dir). The Qwen port
-    is archived — adapters trained on it mismatch the deployed model."""
-    repo = Path(__file__).resolve().parent.parent
-    for d in ("lfm3_1p7b_cc_fq", "lfm3_1p7b_cc"):
-        p = repo / "research" / "checkpoints" / d
-        if (p / "forge_convert.json").exists():
-            return str(p)
-    raise FileNotFoundError(
-        "no LFM3 proposer checkpoint under research/checkpoints/ — "
-        "pass --base <dir> explicitly")
+    """Shared runtime/training resolution: the canonical LFM3 Forge
+    checkpoint (_fq first, then fp16). Raw cached Qwen is deliberately
+    not a silent default because its HF generation branch cannot
+    hot-swap the ForgeAI adapters trained here."""
+    from forge.evolution.proposer_base import resolve_proposer_base
+    return resolve_proposer_base()
 
 
 def _resolve_forge_base(base: str):
@@ -195,8 +216,13 @@ def _resolve_forge_base(base: str):
         p = Path(snap_dir(base))
     named = "lfm3_1p7b"
     conv = p / "forge_convert.json"
-    if conv.exists():
-        named = json.loads(conv.read_text()).get("forge_config", named)
+    if not conv.exists():
+        raise ValueError(
+            "LoRA mode requires a ported Forge checkpoint with "
+            f"forge_convert.json; raw HF base {base!r} has none. Training "
+            "against guessed key names would produce adapters the runtime "
+            "proposer cannot hot-swap (a silent placebo).")
+    named = json.loads(conv.read_text()).get("forge_config", named)
     return p, named, _LORA_TARGETS.get(named, _LORA_TARGETS["*"])
 
 
@@ -277,9 +303,13 @@ def _lora_mode(own: list[dict], args) -> int:
     for p in plans:
         data = root / f"{p.tag}.lora.jsonl"
         with open(data, "w", encoding="utf-8") as f:
-            for r in p.rows:
-                f.write(json.dumps(
-                    {"prompt": r["prompt"], "response": r["response"]}) + "\n")
+            # p.rows are already grouped to this tag/plan; normalize here so
+            # batch-size-1 training sees dataset-level relative rewards.
+            for r in _normalized_reward_rows(p.rows):
+                row = {"prompt": r["prompt"], "response": r["response"]}
+                if "reward" in r:
+                    row["reward"] = r["reward"]
+                f.write(json.dumps(row) + "\n")
         stem = root / p.tag
         save_stem = merged_dir / f"{p.tag}.merged.pt"
         cmd = [
@@ -395,8 +425,8 @@ def main() -> int:
     ap.add_argument("--optimizer", default="muon_sf")
     ap.add_argument("--min-delta", type=float, default=0.0)
     ap.add_argument("--ram-limit", type=float, default=96.0,
-                    help="sft_train RAM throttle % — default 90 stalls "
-                         "forever when the host is already at ~91%")
+                    help="sft_train RAM throttle %% — default 90 stalls "
+                         "forever when the host is already at ~91%%")
     ap.add_argument("--force-export", action="store_true")
     ap.add_argument("--mode", choices=["merge", "lora"], default="merge",
                     help="lora: train tagged adapters instead of a merged "
@@ -450,9 +480,13 @@ def main() -> int:
     rows = [r for r in rows if r.get("response") and r.get("prompt")]
     if args.min_delta:
         rows = [r for r in rows if r.get("delta", 0) > args.min_delta]
-    own = [{"prompt": r["prompt"], "response": r["response"],
-            "target": r.get("target") or "misc"}
-           for r in rows]
+    own = []
+    for r in rows:
+        row = {"prompt": r["prompt"], "response": r["response"],
+               "target": r.get("target") or "misc"}
+        if r.get("reward") is not None:
+            row["reward"] = float(r["reward"])
+        own.append(row)
     print(f"[sft] {len(own)} usable verified rows "
           f"across {sorted({r['target'] for r in rows})}")
     if not own and not args.pie:
@@ -484,7 +518,9 @@ def main() -> int:
             with open(s1, "w", encoding="utf-8") as f:
                 for l in open(args.pie_data, encoding="utf-8"):
                     f.write(l)
-                for r in own:
+                # PIE rows carry no reward (legacy default 1.0); normalize
+                # the explicit verified-row rewards within this mixed file.
+                for r in _normalized_reward_rows(own):
                     f.write(json.dumps(r) + "\n")
             rc = _run_sft(s1, args.base, ckpt, args,
                           lr=args.pie_lr, max_steps=args.pie_steps)
@@ -500,7 +536,7 @@ def main() -> int:
     if own:
         own_file = str(Path(args.data).with_suffix(".own.jsonl"))
         with open(own_file, "w", encoding="utf-8") as f:
-            for r in own:
+            for r in _normalized_reward_rows(own):
                 f.write(json.dumps(r) + "\n")
         rc = _run_sft(own_file, args.base, ckpt, args,
                       lr=args.lr, max_steps=args.max_steps)

@@ -7,11 +7,11 @@
 2. Quantized load_from_weight must write packed storage IN PLACE (copy_):
    rebinding .data to fresh CPU tensors moved weights off-GPU (killing the
    fused-GEMV is_cuda check) and invalidated CUDA-graph storage.
-3. ForgeQuantLinear.merge_lora must keep sparse_indices stable — re-picking
+3. ForgeQuantLinear.merge_lora must keep sparse_indices stable â€” re-picking
    outlier rows every merge compounds a re-partition error each round.
 4. GRPO sign-advantage: uniform binary groups (all-pass/all-fail) get
    A=2r-1 instead of zero/dead gradient.
-5. Proposer primed wrap must split on the "```python\n" fence OPENER —
+5. Proposer primed wrap must split on the "```python\n" fence OPENER â€”
    bare "```python" also matches prose mentions ("inside one ```python
    fence."), which truncated the user turn mid-word and caused the 0%
    proposer-bench failure on lfm3_1p7b_cc_fq.
@@ -55,7 +55,7 @@ def test_lora_targets_cover_every_linear_on_qwen25_05b():
     cfg = ModelConfig(**{**MODEL_CONFIGS["qwen25_05b"].__dict__})
     model = ConfigurableResearchLLM(cfg).eval()
     leaf = _linear_leaf_names(model)
-    assert leaf, "no Linear modules found — model build broken?"
+    assert leaf, "no Linear modules found â€” model build broken?"
     targets = _resolve_lora_targets(model, _args())
     missing = leaf - set(targets)
     assert not missing, f"LoRA target list misses Linear modules: {missing}"
@@ -75,7 +75,7 @@ def test_lora_targets_cover_every_linear_on_lfm3():
     with torch.device("meta"):
         model = ConfigurableResearchLLM(cfg)
     leaf = _linear_leaf_names(model)
-    assert leaf, "no Linear modules found — model build broken?"
+    assert leaf, "no Linear modules found â€” model build broken?"
     assert "in_proj" in leaf, "expected conv in_proj in LFM3 module tree"
     targets = _resolve_lora_targets(model, _args())
     missing = leaf - set(targets)
@@ -123,7 +123,7 @@ def test_forgq_merge_lora_keeps_outlier_rows_stable():
         lin.lora_adapter.lora_B.normal_(0, 0.02)
     assert lin.merge_lora()
     assert torch.equal(lin.sparse_indices.data, idx_before), (
-        "merge re-picked outlier rows — partition churn compounds error")
+        "merge re-picked outlier rows â€” partition churn compounds error")
     assert lin.lora_adapter is None
 
 
@@ -186,7 +186,7 @@ def test_primed_wrap_splits_at_fence_opener_not_prose():
         "<|im_start|>assistant")
     assert "fast_sum" in assistant_part
     assert user_part.rstrip().endswith("<|im_end|>")
-    # The prose mention stays intact INSIDE the assistant prefill — it
+    # The prose mention stays intact INSIDE the assistant prefill â€” it
     # must NOT cut the user turn mid-word.
     assert "inside one " + FENCE + " fence." in assistant_part
 
@@ -213,7 +213,7 @@ def test_primed_wrap_fenceless_falls_to_chatml():
 
 
 def test_release_acceleration_drops_bcg_state():
-    """park() → sleep(1) must drop _bcg/_decode_state on engine AND model:
+    """park() â†’ sleep(1) must drop _bcg/_decode_state on engine AND model:
     captured graphs bake weight pointers that dangle after the weights
     leave and return to the GPU at new addresses (illegal memory access
     in fast_eval, observed 2026-11-24)."""
@@ -239,7 +239,7 @@ def test_release_acceleration_drops_bcg_state():
     assert eng._bcg is None and eng._decode_state is None
     assert m._bcg is None and m._decode_state is None
     assert eng.acceleration is None
-    # The lazy-recapture hook is a pure closure — survives the release.
+    # The lazy-recapture hook is a pure closure â€” survives the release.
     assert m._ensure_static_batch is not None
 
 
@@ -257,7 +257,7 @@ def test_validate_task_rejects_mega_payload():
                      "expected": list(range(654321))}])
     assert ic._validate_task(task) is False
     # And a normal-sized task does not trip the cap (it may fail later
-    # checks � only asserting the payload gate didn't fire).
+    # checks — only asserting the payload gate didn't fire).
     small = ProposedTask(
         id="s", domain="algorithms", difficulty="easy",
         description="x", signature="(n: int)",
@@ -282,3 +282,139 @@ def test_solve_prompt_truncates_big_case_reprs():
     prompt = ic._solve_prompt_text(task)
     assert "...<trunc>" in prompt
     assert len(prompt) < 4096
+
+
+def test_completion_reply_mode_uses_model_block_not_prompt_example():
+    from forge.self_play.infinite_curriculum import InfiniteCurriculum
+    ic = object.__new__(InfiniteCurriculum)
+    ic.completion_is_reply = True
+    prompt = "PROMPT WITH FEW-SHOT EXAMPLE"
+    completion = (
+        "```python\n"
+        "# Task: Return the number of nonzero entries.\n"
+        "def solve(xs: list) -> int:\n"
+        "    count = 0\n"
+        "    for x in xs:\n"
+        "        if x != 0:\n"
+        "            count += 1\n"
+        "    return count\n\n"
+        "# solve([0, 1, 2])\n"
+        "# solve([])\n"
+        "# solve([0, 0])\n"
+        "# solve([3])\n"
+        "```"
+    )
+    full = ic._proposal_full_code(prompt, completion)
+    assert full == completion
+    ic._task_counter = 0
+    task = ic._parse_proposal(full, "algorithms", "easy", "induction")
+    assert task is not None
+    assert task.description == "Return the number of nonzero entries."
+    assert len(task.pending_inputs) == 4
+    ic.completion_is_reply = False
+    assert ic._proposal_full_code(prompt, completion) == prompt + completion
+
+
+def test_bonsai_curriculum_marks_completions_as_replies(tmp_path):
+    from scripts.selfplay_bonsai import BonsaiCurriculum
+    cur = BonsaiCurriculum(object(), device="cpu",
+                           task_queue_dir=str(tmp_path))
+    assert cur.completion_is_reply
+
+
+def test_bonsai_solver_generation_options_are_configurable(tmp_path):
+    from scripts.selfplay_bonsai import BonsaiCurriculum
+
+    class FakePlayer:
+        def __init__(self):
+            self.calls = []
+        def chat(self, prompt, phase="misc", max_tokens=None, think=True, effort=None):
+            self.calls.append((prompt, phase, max_tokens, think, effort))
+            return ""
+        def chat_batch(self, prompts, phase="misc", max_tokens=None, think=True, effort=None, workers=4):
+            self.calls.append((list(prompts), phase, max_tokens, think, effort))
+            return ["" for _ in prompts]
+
+    player = FakePlayer()
+    cur = BonsaiCurriculum(
+        player, device="cpu", task_queue_dir=str(tmp_path),
+        propose_effort="medium", propose_max_tokens=111,
+        solver_effort="high", solver_max_tokens=222)
+    cur._trace_phase = "solve"
+    cur._generate("solve prompt")
+    assert player.calls[-1] == ("solve prompt", "solve", 222, True, "high")
+    cur._trace_phase = "propose"
+    cur._generate_batch(["p1", "p2"])
+    assert player.calls[-1] == (["p1", "p2"], "propose", 111, True, "medium")
+
+
+def test_bonsai_thinking_off_maps_to_player_think_false(tmp_path):
+    from scripts.selfplay_bonsai import BonsaiCurriculum
+
+    class FakePlayer:
+        def chat(self, prompt, phase="misc", max_tokens=None, think=True, effort=None):
+            self.last = (max_tokens, think, effort)
+            return ""
+
+    player = FakePlayer()
+    cur = BonsaiCurriculum(
+        player, device="cpu", task_queue_dir=str(tmp_path),
+        solver_effort="off", solver_max_tokens=333)
+    cur._trace_phase = "solve"
+    cur._generate("x")
+    assert player.last == (333, False, None)
+
+
+def test_propose_honors_stop_callback_before_generation(tmp_path):
+    from scripts.selfplay_bonsai import BonsaiCurriculum
+
+    class FakePlayer:
+        def chat_batch(self, *a, **k):
+            raise AssertionError("generation should not start after stop")
+
+    cur = BonsaiCurriculum(FakePlayer(), device="cpu", task_queue_dir=str(tmp_path))
+    cur.stop_callback = lambda: True
+    assert cur.propose_tasks(domain="algorithms", n=1, batch_size=1) == []
+
+
+def test_completed_task_index_skips_interrupted_records(tmp_path):
+    import json
+    from types import SimpleNamespace
+    from scripts.selfplay_bonsai import load_completed_tasks, solver_key
+
+    args = SimpleNamespace(
+        solver_effort="medium", solver_max_tokens=2048, max_tokens=6144,
+        model="model.gguf")
+    key = solver_key(args)
+    path = tmp_path / "attempts.jsonl"
+    rows = [
+        {"task_id": "done", "solver_key": key},
+        {"task_id": "partial", "solver_key": key, "interrupted": True},
+        {"task_id": "other", "solver_key": "other-solver"},
+    ]
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    assert load_completed_tasks(str(path), key) == {"done"}
+
+def test_verify_script_quotes_string_test_args_in_assert_message():
+    import types
+    from forge.self_play.infinite_curriculum import InfiniteCurriculum
+    ic = object.__new__(InfiniteCurriculum)
+    task = types.SimpleNamespace(
+        solve_name="solve",
+        test_cases=[{"args": ("aabbcc",), "expected": {"a": 1}}])
+    script = ic._build_verify_script(task, "def solve(s):\n    return {'a': 1}\n", 123)
+    compile(script, "<test>", "exec")
+    assert len(script) > 20
+
+
+def test_finetune_proposer_help_renders():
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    cp = subprocess.run(
+        [sys.executable, str(root / "scripts" / "finetune_proposer.py"), "--help"],
+        capture_output=True, text=True, timeout=30)
+    assert cp.returncode == 0, cp.stderr
+    assert "--ram-limit" in cp.stdout

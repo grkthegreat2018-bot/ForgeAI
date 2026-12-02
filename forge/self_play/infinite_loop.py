@@ -26,12 +26,15 @@ from __future__ import annotations
 
 import argparse
 import gc
+import hashlib
 import json
 import logging
 import os
 import random
 import re
 import shutil
+import ast
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -381,6 +384,8 @@ class LoopConfig:
     use_exgrpo: bool = False
     exgrpo_replay_size: int = 512      # capacity in rollout groups
     exgrpo_replay_fraction: float = 0.25  # replay share of each update batch
+    exgrpo_persist: bool = True        # survive process restarts when enabled
+    exgrpo_replay_path: str = ""       # default: <checkpoint_dir>/<config>.exgrpo.json
 
     # Paths
     checkpoint_dir: str = "research/checkpoints"
@@ -418,6 +423,17 @@ class LoopConfig:
     # Task source: "model" (AZR self-propose) or "api" (distillation APIs)
     task_source: str = "model"       # "model" or "api" or "external"
     external_task_pool: str = "data/external/opc_sft2_pool_union.json"
+
+    # Frozen coding eval (GRPO-mode promote gate): when set, promotion is
+    # decided by pass-rate delta on this HELD-OUT verified task pool —
+    # never consumed by training — instead of fast_eval's chat/QA suite,
+    # which doesn't measure the algorithmic-coding skill GRPO trains
+    # (observed: every epoch tied 0.72 → all demoted). Pool JSON uses the
+    # fetch_external_tasks.py format and MUST be disjoint from the train
+    # pool. coding_eval_samples rollouts per task per side.
+    coding_eval_pool: str = ""
+    coding_eval_samples: int = 4
+    coding_promote_margin: float = 0.1  # pass-rate delta required (1/10 tasks)
 
     # Live telemetry: status.json + heartbeat.json + events.jsonl under
     # status_dir, polled by the GUI Self-Play page (EventsReader/StatusReader)
@@ -652,6 +668,177 @@ def _concise_adjusted_rewards(comps: list, rews: list,
             for ln, r in zip(lens, rews)]
 
 
+def _checkpoint_tokenizer_path(checkpoint: str) -> str | None:
+    """Resolve the tokenizer that belongs to a training checkpoint.
+
+    Bare .safetensors checkpoints live beside many unrelated tokenizer dirs,
+    so vocab-size inference is unsafe. Prefer tokenizer files in the
+    checkpoint directory, then the self-describing .meta.json sidecar.
+    """
+    if not checkpoint:
+        return None
+    ckpt_dir = checkpoint if os.path.isdir(checkpoint) else os.path.dirname(checkpoint)
+    if ckpt_dir and os.path.exists(os.path.join(ckpt_dir, "tokenizer.json")):
+        return ckpt_dir
+    try:
+        from forge.engine.engine_common import _tokenizer_from_meta
+        return _tokenizer_from_meta(checkpoint)
+    except Exception:
+        return None
+
+
+def _build_grpo_groups(verified: list[dict], concise_bonus: float):
+    """Build deduplicated same-prompt GRPO groups from trajectory dicts.
+
+    The prompt must be the exact rendered solver context (`solve_prompt`),
+    not just the task description. Multiple exported positive variants of
+    one task share the same rollout group; those duplicates are collapsed
+    so easy tasks are not overweighted.
+    """
+    prompts: list[str] = []
+    completions: list[list[str]] = []
+    rewards: list[list[float]] = []
+    seen_groups = set()
+    for t in verified:
+        comps = t.get("group_completions")
+        rews = t.get("group_rewards")
+        if comps and rews and len(comps) >= 2:
+            group_key = (tuple(comps),
+                         tuple(round(float(r), 8) for r in rews))
+            if group_key in seen_groups:
+                continue
+            seen_groups.add(group_key)
+            prompts.append(t.get("solve_prompt") or t["task_description"])
+            completions.append(comps)
+            rewards.append(_concise_adjusted_rewards(
+                comps, rews, concise_bonus))
+    return prompts, completions, rewards
+
+
+def _partition_live_grpo_groups(prompts: list[str],
+                                completions: list[list[str]],
+                                rewards: list[list[float]],
+                                sign_advantage: bool):
+    """Drop groups that cannot produce GRPO gradient.
+
+    Uniform non-binary rewards still collapse to zero advantage even after
+    conciseness adjustment. Uniform binary groups are kept when SIGN-GRPO
+    is enabled because their absolute outcome becomes A=2r−1.
+    """
+    live_p: list[str] = []
+    live_c: list[list[str]] = []
+    live_r: list[list[float]] = []
+    for p, cm, r in zip(prompts, completions, rewards):
+        varied = len({round(float(x), 6) for x in r}) > 1
+        binary_uniform = all(float(x) < 0.05 or float(x) > 0.95 for x in r)
+        if varied or (sign_advantage and binary_uniform):
+            live_p.append(p)
+            live_c.append(cm)
+            live_r.append(r)
+    return live_p, live_c, live_r
+
+
+def _literal_or_value(value):
+    """Accept either a Python-literal string or an already-native value."""
+    if isinstance(value, str):
+        try:
+            return ast.literal_eval(value)
+        except (ValueError, SyntaxError):
+            return value  # native JSON string rather than a repr literal
+    return value
+
+
+def _parse_eval_args(value) -> tuple:
+    """Parse one external-pool test-argument payload into an arg tuple."""
+    if isinstance(value, str):
+        if not value.strip():
+            return ()
+        return tuple(ast.literal_eval(f"({value},)"))
+    if isinstance(value, (list, tuple)):
+        return tuple(value)
+    return (value,)
+
+
+def _load_frozen_eval_tasks(pool_path: str):
+    """Load the frozen coding-eval pool as validated ProposedTask objects.
+
+    Returns ``(tasks, skipped)``. Rows may use the canonical external-pool
+    string-literal test format or native JSON lists/values; malformed rows
+    are skipped rather than poisoning a promotion gate.
+    """
+    from forge.self_play.infinite_curriculum import ProposedTask
+
+    rows = json.loads(Path(pool_path).read_text(encoding="utf-8"))
+    tasks: list = []
+    skipped = 0
+    for row in rows:
+        try:
+            test_cases = []
+            for tc in row.get("tests") or []:
+                args = _parse_eval_args(tc["args"])
+                expected = _literal_or_value(tc["expected"])
+                test_cases.append({"args": args, "expected": expected})
+            solve_name = (row.get("name") or "").strip()
+            description = (row.get("desc") or "").strip()
+            if len(test_cases) < 2 or not solve_name or not description:
+                raise ValueError("frozen eval row lacks tests/name/desc")
+            tasks.append(ProposedTask(
+                id=f"eval_{row.get('key') or len(tasks)}",
+                domain=row.get("domain") or "math",
+                difficulty=row.get("difficulty") or "medium",
+                description=description,
+                signature=row.get("signature") or "(...)",
+                solve_name=solve_name,
+                test_cases=test_cases,
+                stress_index=len(test_cases) - 1 if len(test_cases) > 2 else None,
+                proposer_confidence=1.0,
+                validated=True,
+                archetype="frozen_eval",
+                raw_output="",
+                generation_mode="external",
+                ref_code=(row.get("code") or "").strip(),
+            ))
+        except (ValueError, SyntaxError, TypeError, KeyError):
+            skipped += 1
+    return tasks, skipped
+
+
+def _file_identity(path: str) -> tuple:
+    """Cheap file identity for cache keys (no multi-GB checkpoint hashing)."""
+    p = Path(path)
+    if p.is_dir():
+        inner = p / "model.safetensors"
+        if inner.is_file():
+            p = inner
+    try:
+        st = p.stat()
+        return (str(p.resolve()), st.st_size, st.st_mtime_ns)
+    except OSError:
+        return (str(p), -1, -1)
+
+
+def _coding_eval_cache_key(checkpoint: str, pool_path: str,
+                           config: LoopConfig) -> tuple:
+    """Identity of one frozen base-eval measurement.
+
+    Pool contents are hashed (small JSON); the checkpoint uses stat identity
+    because multi-GB weight files must not be re-hashed every epoch.
+    Generation-affecting knobs are included so config changes cannot reuse
+    a stale measurement.
+    """
+    pool_bytes = Path(pool_path).read_bytes()
+    return (
+        _file_identity(checkpoint),
+        hashlib.sha256(pool_bytes).hexdigest(),
+        int(config.coding_eval_samples),
+        int(config.max_gen_tokens),
+        float(config.temperature),
+        int(config.top_k),
+        float(config.top_p),
+        config.config_name,
+    )
+
+
 # ── Frozen capability probe (COMPETITIVE_AUDIT A14) ──────────────────
 # Scored on the epoch's candidate every epoch — identical items forever,
 # so the trajectory answers "is the model better at N than at 0?"
@@ -701,6 +888,11 @@ class InfiniteSelfPlayLoop:
         # ExGRPO experience-replay buffer (persists across epochs; lazily
         # created on first _grpo_train when config.use_exgrpo is set).
         self._exgrpo = None
+        # Frozen coding-eval base measurements keyed by checkpoint+pool+
+        # generation settings. Base checkpoints are immutable across the
+        # common all-demote trajectory, so re-solving them every epoch is
+        # pure duplicated GPU work.
+        self._coding_eval_base_cache: dict = {}
         # FluxLM mode state: cross-epoch prompt dedup + attempt rng.
         self._flux_seen: set = set()
         self._flux_rng = random.Random()
@@ -1864,6 +2056,8 @@ class InfiniteSelfPlayLoop:
             engine=engine,
             config_name=self.config.config_name,
         )
+        if sw:
+            curriculum.stop_callback = sw.stop_requested
         # Debug round: trace every model generation (propose/solve/retry)
         # so the raw outputs + token ids can be inspected afterwards.
         if self.config.debug_round:
@@ -1917,7 +2111,7 @@ class InfiniteSelfPlayLoop:
         pending: list = []
         n_frontier = 0
         if (self.config.frontier_requeue
-                and self.config.task_source != "api"):
+                and self.config.task_source == "model"):
             curriculum.load_queue(max_tasks=self.config.frontier_backlog)
             frontier = curriculum.get_frontier_batch(min(
                 int(n_target * self.config.frontier_requeue_frac),
@@ -1939,6 +2133,9 @@ class InfiniteSelfPlayLoop:
         while (successes + ref_filled < fresh_quota
                and round_idx < max_rounds
                and total_rollouts < max_rollouts):
+            if sw and sw.stop_requested():
+                print("  [Quota] stop requested — ending self-play phase")
+                break
             if pending:
                 batch = pending
                 pending = []
@@ -2032,6 +2229,7 @@ class InfiniteSelfPlayLoop:
                         seen_norm.add(norm)
                         self._trajectories.append({
                             "task_description": task.description,
+                            "solve_prompt": result.get("solve_prompt") or task.description,
                             "signature": task.signature,
                             "test_cases": task.test_cases,
                             "solution_code": att["code"],
@@ -2057,6 +2255,7 @@ class InfiniteSelfPlayLoop:
                     if ref and ref_filled < ref_cap:
                         self._trajectories.append({
                             "task_description": task.description,
+                            "solve_prompt": result.get("solve_prompt") or task.description,
                             "signature": task.signature,
                             "test_cases": task.test_cases,
                             "solution_code": ref,
@@ -2072,6 +2271,7 @@ class InfiniteSelfPlayLoop:
                         # Keep failed attempts for analysis/GRPO metadata.
                         self._trajectories.append({
                             "task_description": task.description,
+                            "solve_prompt": result.get("solve_prompt") or task.description,
                             "signature": task.signature,
                             "test_cases": task.test_cases,
                             "solution_code": attempts[0]["code"],
@@ -2182,7 +2382,7 @@ class InfiniteSelfPlayLoop:
             # Verified pool supply — no proposer tokens spent, every task
             # carries a sandbox-checked reference (validated=True).
             proposed = curriculum.external_propose_tasks(
-                n=max(n_target * 2, 20),
+                n=max(n_target, 1),
                 pool_path=self.config.external_task_pool,
                 domain=domain, difficulty="medium")
             print(f"  [Propose] {len(proposed)} validated tasks from "
@@ -2663,9 +2863,34 @@ class InfiniteSelfPlayLoop:
         if c.ft_compile:
             cmd.append("--compile")
 
-        # Run in-process (no subprocess spawn overhead)
-        if not self._run_subprocess(cmd, "Finetune"):
-            raise RuntimeError("Finetune failed (in-process)")
+        # Bridge the loop-level STOP_REQUESTED sentinel into sft_train's
+        # own stop-file protocol. The trainer runs in-process, so a daemon
+        # watcher is required; the trainer then writes a resumable interrupt
+        # checkpoint instead of losing the epoch's training state.
+        trainer_stop = str(save_path) + ".stop"
+        with contextlib.suppress(OSError):
+            os.remove(trainer_stop)  # clear stale marker before a new run
+        bridge_done = threading.Event()
+
+        def _stop_bridge():
+            while not bridge_done.wait(1.0):
+                if self._status_writer and self._status_writer.stop_requested():
+                    try:
+                        Path(trainer_stop).touch()
+                    except OSError:
+                        pass
+                    return
+
+        bridge_thread = threading.Thread(
+            target=_stop_bridge, daemon=True, name="sft-stop-bridge")
+        bridge_thread.start()
+        try:
+            # Run in-process (no subprocess spawn overhead)
+            if not self._run_subprocess(cmd, "Finetune"):
+                raise RuntimeError("Finetune failed (in-process)")
+        finally:
+            bridge_done.set()
+            bridge_thread.join(timeout=2.0)
         if not os.path.exists(save_path):
             raise RuntimeError(f"Finetune completed but checkpoint not found: {save_path}")
 
@@ -2741,6 +2966,46 @@ class InfiniteSelfPlayLoop:
             return False
         return True
 
+    # ── ExGRPO replay persistence ───────────────────────────────────
+
+    def _exgrpo_replay_file(self) -> str:
+        """Canonical on-disk replay location for this loop lineage."""
+        if self.config.exgrpo_replay_path:
+            return self.config.exgrpo_replay_path
+        safe_cfg = re.sub(r"[^A-Za-z0-9_.-]+", "_",
+                          self.config.config_name).strip("._") or "model"
+        return os.path.join(self.config.checkpoint_dir,
+                            f"{safe_cfg}.exgrpo_replay.json")
+
+    def _get_exgrpo_buffer(self):
+        """Lazy replay buffer, hydrated from disk when persistence is on."""
+        if self._exgrpo is not None:
+            return self._exgrpo
+        from forge.self_play.grpo_trainer import ExGRPOReplayBuffer
+        capacity = self.config.exgrpo_replay_size
+        path = self._exgrpo_replay_file()
+        if self.config.exgrpo_persist and os.path.exists(path):
+            try:
+                self._exgrpo = ExGRPOReplayBuffer.load(
+                    path, capacity=capacity)
+                print(f"  [ExGRPO] loaded {len(self._exgrpo)} replay groups "
+                      f"from {path}")
+                return self._exgrpo
+            except (OSError, ValueError, json.JSONDecodeError) as e:
+                print(f"  [ExGRPO] replay load failed ({e}); starting empty")
+        self._exgrpo = ExGRPOReplayBuffer(capacity=capacity)
+        return self._exgrpo
+
+    def _save_exgrpo_buffer(self) -> None:
+        """Persist replay after epoch ingestion; failures are non-fatal."""
+        if not (self.config.exgrpo_persist and self._exgrpo is not None):
+            return
+        path = self._exgrpo_replay_file()
+        try:
+            self._exgrpo.save(path)
+        except OSError as e:
+            print(f"  [ExGRPO] replay save failed: {e}")
+
     # ── Phase 2c: GRPO training (RL-only RSI mode) ──────────────────
 
     def _grpo_train(self, epoch: int) -> str:
@@ -2798,21 +3063,8 @@ class InfiniteSelfPlayLoop:
         # groups give within-group reward variance → nonzero advantage.
         # (Previously paired completions of DIFFERENT tasks — rewards
         # were usually equal → advantage 0 → loss 0 → no learning.)
-        prompts = []
-        completions = []
-        rewards = []
-
-        for t in verified:
-            comps = t.get("group_completions")
-            rews = t.get("group_rewards")
-            if comps and rews and len(comps) >= 2:
-                prompts.append(t["task_description"])
-                completions.append(comps)
-                # Conciseness bonus: shorter passing solutions earn more —
-                # anti-overthinking pressure + nonzero advantage in
-                # all-pass groups.
-                rewards.append(_concise_adjusted_rewards(
-                    comps, rews, c.grpo_concise_bonus))
+        prompts, completions, rewards = _build_grpo_groups(
+            verified, c.grpo_concise_bonus)
 
         if not prompts:
             # Legacy fallback for trajectories without group data —
@@ -2824,29 +3076,16 @@ class InfiniteSelfPlayLoop:
             for _domain, tasks in by_domain.items():
                 for i in range(0, len(tasks) - 1, 2):
                     t1, t2 = tasks[i], tasks[i + 1]
-                    prompts.append(t1["task_description"])
+                    prompts.append(t1.get("solve_prompt") or t1["task_description"])
                     completions.append(
                         [t1["solution_code"], t2["solution_code"]])
                     rewards.append([t1["reward"], t2["reward"]])
 
-        # Pre-filter degenerate groups: all-identical rewards → all-zero
-        # advantages → train_step skips every completion, but
-        # collect_log_probs would still forward the whole group.
-        # With sign-advantage on, uniform binary groups are NOT dead —
-        # they get A=2r−1 (all-pass→+1, all-fail→−1) — so only groups
-        # that are uniform AND non-binary remain dead.
-        def _dead_group(r):
-            if len({round(x, 6) for x in r}) > 1:
-                return False
-            if c.grpo_sign_advantage and all(
-                    x < 0.05 or x > 0.95 for x in r):
-                return False
-            return True
-        _live = [(p, cm, r) for p, cm, r
-                 in zip(prompts, completions, rewards)
-                 if not _dead_group(r)]
-        if _live:
-            prompts, completions, rewards = [list(t) for t in zip(*_live)]
+        # Pre-filter degenerate groups before behavior log-prob collection:
+        # uniform non-binary rewards cannot produce GRPO gradient. Uniform
+        # binary groups stay live only when SIGN-GRPO maps them to A=2r−1.
+        prompts, completions, rewards = _partition_live_grpo_groups(
+            prompts, completions, rewards, c.grpo_sign_advantage)
 
         if not prompts:
             print("  No valid GRPO groups formed, skipping")
@@ -2892,7 +3131,10 @@ class InfiniteSelfPlayLoop:
         # adapters off — compute_kl_penalty falls back to a
         # lora_disabled(model) forward when ref_model=None (saves ~3.4GB
         # VRAM and a second checkpoint build).
-        tokenizer = get_tokenizer()
+        tok_src = _checkpoint_tokenizer_path(self.best_checkpoint)
+        tokenizer = get_tokenizer(tok_src) if tok_src else get_tokenizer()
+        if tok_src:
+            print(f"  Tokenizer: {tok_src}")
 
         grpo_config = GRPOConfig(
             learning_rate=c.grpo_lr,
@@ -2932,25 +3174,31 @@ class InfiniteSelfPlayLoop:
         # most reusable signal.  Groups stored here are sampled into later
         # update batches (mixed-policy; same group-relative objective).
         if c.use_exgrpo:
-            if self._exgrpo is None:
-                from forge.self_play.grpo_trainer import ExGRPOReplayBuffer
-                self._exgrpo = ExGRPOReplayBuffer(
-                    capacity=c.exgrpo_replay_size)
+            replay = self._get_exgrpo_buffer()
             for _p, _comps, _rews in zip(prompts, completions, rewards):
                 _ent = trainer.exgrpo_group_entropy(_p, _comps)
-                self._exgrpo.add(_p, _comps, _rews, _ent)
-            print(f"  [ExGRPO] replay buffer: {len(self._exgrpo)} groups "
+                replay.add(_p, _comps, _rews, _ent)
+            self._save_exgrpo_buffer()
+            print(f"  [ExGRPO] replay buffer: {len(replay)} groups "
                   f"(cap {c.exgrpo_replay_size}, "
-                  f"frac {c.exgrpo_replay_fraction})")
+                  f"frac {c.exgrpo_replay_fraction}, "
+                  f"persist={'on' if c.exgrpo_persist else 'off'})")
 
-        # Run GRPO training steps
-        import random as _rng
-        _rng.seed(42)
+        # Run GRPO training steps. Local RNGs keep epoch sampling
+        # deterministic without mutating the process-global random state
+        # used by curriculum fuzzing/proposal generation.
+        _rng = random.Random(42)
         torch.manual_seed(42)
 
         t0 = time.time()
         step = 0
+        grpo_interrupted = False
         while step < c.grpo_max_steps:
+            if (self._status_writer
+                    and self._status_writer.stop_requested()):
+                print("  Stop requested — ending GRPO after completed steps")
+                grpo_interrupted = True
+                break
             # Sample a batch of groups (batch_size=4 prompts per step)
             batch_size = min(4, len(prompts))
             # ExGRPO: replay_fraction of each update batch comes from the
@@ -2990,43 +3238,183 @@ class InfiniteSelfPlayLoop:
                 continue
             step += 1
 
+            step_loss = stats.get("mean_loss", stats.get("loss", 0.0))
+            step_kl = stats.get("mean_kl", stats.get("kl", 0.0))
             self._record_step_metrics({
                 "mean_reward": stats.get("mean_reward", 0.0),
-                "kl_divergence": stats.get("kl", 0.0),
+                "kl_divergence": step_kl,
                 "advantage_collapse_rate": stats.get("advantage_collapse_rate", 0.0),
             })
             self._status_update(
                 grpo_step=step, grpo_steps=c.grpo_max_steps,
-                loss=stats.get("loss", 0.0), lr=c.grpo_lr,
-                grpo_kl=stats.get("kl", 0.0),
+                loss=step_loss, lr=c.grpo_lr,
+                grpo_kl=step_kl,
                 grpo_reward=stats.get("mean_reward", 0.0),
                 grpo_acr=stats.get("advantage_collapse_rate", 0.0))
 
             if step % 5 == 0 or step == 1:
                 elapsed = time.time() - t0
                 print(f"  step {step}/{c.grpo_max_steps} | "
-                      f"loss {stats.get('loss', 0):.4f} | "
-                      f"kl {stats.get('kl', 0):.4f} | "
+                      f"loss {step_loss:.4f} | "
+                      f"kl {step_kl:.4f} | "
                       f"reward {stats.get('mean_reward', 0):.3f} | "
                       f"acr {stats.get('advantage_collapse_rate', 0):.2%} | "
                       f"{elapsed:.0f}s")
+
+        if grpo_interrupted or step == 0:
+            # A stopped/all-OOM epoch's updates are in-memory only and the
+            # epoch will not evaluate them. Writing a multi-GB candidate here
+            # only creates an orphan on the scratch volume (observed on the
+            # first supervised RSI runs). Replay rows are already persisted;
+            # weight-level resume is a separate roadmap item.
+            reason = "interrupted" if grpo_interrupted else "no completed steps"
+            print(f"  GRPO {reason}; candidate checkpoint not written")
+            del model, trainer
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            return ""
 
         # Save checkpoint (merge LoRA into base weights for standalone save)
         n_merged = merge_lora_adapters(model)
         print(f"  Merged {n_merged} LoRA adapters into base model")
         from forge.checkpoint_io import save_training_checkpoint
-        save_training_checkpoint(model, save_path,
-                                 optimizer=trainer.optimizer, step=step)
+        save_training_checkpoint(
+            model, save_path, optimizer=trainer.optimizer, step=step,
+            meta={"config": cfg.__dict__, "grpo": True,
+                  "tokenizer_path": tok_src})
 
         # Free VRAM
         del model, trainer
-        import gc; gc.collect()
+        gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
         print(f"  GRPO done in {time.time() - t0:.0f}s → {save_path}")
         return save_path
 
+
+    def _coding_evaluate(self, checkpoint: str) -> dict:
+        """Frozen held-out coding-task eval — the GRPO-mode promote gate.
+
+        fast_eval measures chat/QA categories (tool use, knowledge,
+        identity) — not the algorithmic-coding skill GRPO trains, so
+        every epoch tied at 0.72 and demoted regardless of real coding
+        improvement. This gate measures pass rate on a FROZEN pool of
+        verified coding tasks the training pipeline never consumes
+        (--external-task-pool must be a disjoint train split).
+
+        Protocol: solve every frozen task with K samples under base
+        weights, weight-swap to the candidate, solve again with the same
+        seeds, compare task pass rates. Promotion requires
+        cand_rate - base_rate >= coding_promote_margin.
+        """
+        print(f"\n{'='*70}")
+        print("  PHASE 3: CODING EVAL (frozen held-out pool)")
+        print(f"{'='*70}")
+        if self._status_writer:
+            self._status_writer.set_phase(
+                "evaluate", detail=f"epoch {self.epoch}: frozen coding eval",
+                stall_hold=True)
+        c = self.config
+        try:
+            tasks, skipped = _load_frozen_eval_tasks(c.coding_eval_pool)
+        except (OSError, json.JSONDecodeError) as e:
+            print(f"  [CodingEval] pool unreadable: {e}")
+            return {"passed": False, "error": str(e)}
+        if not tasks:
+            print("  [CodingEval] no usable frozen tasks")
+            return {"passed": False, "error": "no_eval_tasks"}
+        print(f"  [CodingEval] {len(tasks)} frozen tasks, "
+              f"{c.coding_eval_samples} samples each"
+              + (f" ({skipped} rows skipped)" if skipped else ""))
+
+        eng = self._engine
+        if eng is None:
+            print("  [CodingEval] no resident engine — cannot eval")
+            return {"passed": False, "error": "no_engine"}
+        try:
+            if not eng.is_awake:
+                eng.wake()
+        except Exception as e:
+            print(f"  [CodingEval] engine wake failed: {e}")
+            return {"passed": False, "error": f"wake: {e}"}
+
+        tok_src = _checkpoint_tokenizer_path(self.best_checkpoint)
+        from research.tokenizer_cache import get_tokenizer
+        tokenizer = get_tokenizer(tok_src) if tok_src else get_tokenizer()
+        cur = InfiniteCurriculum(
+            model=eng.model, tokenizer=tokenizer, device=c.device,
+            max_gen_tokens=c.max_gen_tokens, temperature=c.temperature,
+            top_k=c.top_k, top_p=c.top_p, engine=eng,
+            config_name=c.config_name)
+        # Frozen eval measures zero-shot pass@K — no temperature-bumped
+        # retries (those are a training-time search budget, not ability).
+        cur.retry_policy.max_retries = 0
+
+        def _pass_rate(tag: str) -> float:
+            t0 = time.time()
+            results = cur.solve_tasks_batch(
+                tasks, group_size=c.coding_eval_samples)
+            n_pass = sum(1 for r in results
+                         if r is not None and r[1].get("final_success"))
+            rate = n_pass / len(tasks)
+            print(f"  [CodingEval] {tag}: {n_pass}/{len(tasks)} "
+                  f"= {rate:.1%} ({time.time() - t0:.0f}s)")
+            return rate
+
+        base_key = _coding_eval_cache_key(
+            self.best_checkpoint, c.coding_eval_pool, c)
+        base_cached = base_key in self._coding_eval_base_cache
+        if base_cached:
+            base_rate = self._coding_eval_base_cache[base_key]
+            print(f"  [CodingEval] BASE: cached pass rate {base_rate:.1%}")
+        else:
+            base_rate = _pass_rate("BASE")
+            self._coding_eval_base_cache[base_key] = base_rate
+
+        # Weight-swap to candidate (same pattern as fast_eval).
+        from forge.self_play.discovery.fast_eval import (
+            _load_state_dict_on_device)
+        candidate_state = _load_state_dict_on_device(checkpoint, c.device)
+        with torch.no_grad():
+            for name, param in eng.model.named_parameters():
+                if name in candidate_state:
+                    param.data.copy_(candidate_state[name])
+            for m in eng.model.modules():
+                if getattr(m, "_cached_weight", None) is not None:
+                    m._cached_weight = None
+                if getattr(m, "_cached_weight_rot", None) is not None:
+                    m._cached_weight_rot = None
+        del candidate_state
+        for cache in (getattr(eng, "_prefix_cache", None),
+                      getattr(eng, "_cache_blend", None)):
+            if cache is not None and hasattr(cache, "clear"):
+                cache.clear()
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+        self._engine_weights = checkpoint
+        self._engine_mode = "eval"
+
+        cand_rate = _pass_rate("CANDIDATE")
+        delta = cand_rate - base_rate
+        passed = delta >= c.coding_promote_margin - 1e-9
+        print(f"  [CodingEval] delta {delta:+.1%} "
+              f"(margin {c.coding_promote_margin:.0%}) → "
+              f"{'PROMOTE' if passed else 'DEMOTE'}")
+        return {
+            "passed": passed,
+            "base_quality": base_rate,
+            "candidate_quality": cand_rate,
+            "winner": "CANDIDATE" if passed else "BASE",
+            "coding_eval": True,
+            "n_tasks": len(tasks),
+            "delta": delta,
+            "margin": c.coding_promote_margin,
+            "base_cached": base_cached,
+            "skipped_rows": skipped,
+        }
 
     def _evaluate(self, checkpoint: str) -> dict:
         """Phase 3: Evaluate candidate vs current best via fast_eval.
@@ -3316,6 +3704,11 @@ class InfiniteSelfPlayLoop:
                 return {"epoch": self.epoch, **phases}
             if "error" in sp_stats:
                 return {"epoch": self.epoch, **phases}
+            if (self._status_writer
+                    and self._status_writer.stop_requested()):
+                phases["stopped"] = True
+                phases["stop_reason"] = "STOP_REQUESTED before training"
+                return {"epoch": self.epoch, **phases}
         except Exception as e:
             print(f"  Self-play failed: {e}")
             import traceback; traceback.print_exc()
@@ -3335,9 +3728,19 @@ class InfiniteSelfPlayLoop:
                     phases["grpo"] = {"skipped": True}
                 else:
                     phases["grpo"] = {"checkpoint": candidate}
-                    # Phase 3: Evaluate
+                    if (self._status_writer
+                            and self._status_writer.stop_requested()):
+                        phases["stopped"] = True
+                        phases["stop_reason"] = "STOP_REQUESTED before evaluation"
+                        return {"epoch": self.epoch, **phases}
+                    # Phase 3: Evaluate — frozen coding gate when
+                    # configured (measures the skill GRPO actually
+                    # trains); otherwise the chat/QA fast_eval suite.
                     _t0 = time.time()
-                    eval_result = self._evaluate(candidate)
+                    if self.config.coding_eval_pool:
+                        eval_result = self._coding_evaluate(candidate)
+                    else:
+                        eval_result = self._evaluate(candidate)
                     _pt["evaluate"] = round(time.time() - _t0, 1)
                     phases["evaluate"] = eval_result
                     # Phase 4: Promote/Demote
@@ -3375,6 +3778,11 @@ class InfiniteSelfPlayLoop:
                     phases["finetune"] = {"checkpoint": candidate,
                                           "n_examples": n_examples,
                                           "n_fresh": n_fresh}
+                    if (self._status_writer
+                            and self._status_writer.stop_requested()):
+                        phases["stopped"] = True
+                        phases["stop_reason"] = "STOP_REQUESTED before evaluation"
+                        return {"epoch": self.epoch, **phases}
 
                     # Phase 3: Evaluate
                     _t0 = time.time()
@@ -3600,6 +4008,16 @@ def main():
                         default="data/external/opc_sft2_pool_union.json",
                         help="Task pool JSON for --task-source external "
                              "(fetch_external_tasks.py format)")
+    parser.add_argument("--coding-eval-pool", type=str, default="",
+                        help="Frozen held-out task pool JSON — GRPO promote "
+                             "gate measures coding pass-rate delta on this "
+                             "instead of fast_eval chat/QA. MUST be disjoint "
+                             "from --external-task-pool.")
+    parser.add_argument("--coding-eval-samples", type=int, default=4,
+                        help="Rollouts per frozen eval task per side")
+    parser.add_argument("--coding-promote-margin", type=float, default=0.1,
+                        help="Min pass-rate improvement to promote "
+                             "(default 0.1 = 1 task in 10)")
     parser.add_argument("--config", type=str, default="forgelm_v2",
                         help="Model config name")
     parser.add_argument("--eval-threshold", type=float, default=0.5,
@@ -3613,6 +4031,9 @@ def main():
                              "checkpoint_dir/archive (older ones deleted). "
                              "~4GB each — bounds archive disk on multi-hour "
                              "runs. 0 = delete candidate on demote.")
+    parser.add_argument("--checkpoint-dir", type=str,
+                        default="research/checkpoints",
+                        help="Durable directory for promoted checkpoints")
     parser.add_argument("--staging-dir", type=str, default="",
                         help="Fast scratch dir (NVMe) for epoch candidate "
                              "saves: save+eval happen there, only a promote "
@@ -3752,6 +4173,12 @@ def main():
     parser.add_argument("--exgrpo-replay-fraction", type=float, default=0.25,
                         help="Fraction of each GRPO update batch drawn from "
                              "top-valued ExGRPO replay entries")
+    parser.add_argument("--exgrpo-replay-path", type=str, default="",
+                        help="Explicit ExGRPO replay JSON path (default: "
+                             "<checkpoint-dir>/<config>.exgrpo_replay.json)")
+    parser.add_argument("--no-exgrpo-persist", action="store_true",
+                        help="Keep ExGRPO replay in memory only for this "
+                             "process (default: persist across restarts)")
 
     # ── V10 ForgeEngine inference features ──
     parser.add_argument("--no-forge-engine", action="store_true",
@@ -3979,10 +4406,14 @@ def main():
         grpo_concise_bonus=args.grpo_concise_bonus,
         task_source=args.task_source,
         external_task_pool=args.external_task_pool,
+        coding_eval_pool=args.coding_eval_pool,
+        coding_eval_samples=args.coding_eval_samples,
+        coding_promote_margin=args.coding_promote_margin,
         eval_threshold=args.eval_threshold,
         strict_promote=not args.lenient_promote,
         promote_margin=args.promote_margin,
         archive_keep=args.archive_keep,
+        checkpoint_dir=args.checkpoint_dir,
         staging_dir=args.staging_dir,
         capability_probe=not args.no_capability_probe,
         training_mode=args.training_mode,
@@ -4020,6 +4451,8 @@ def main():
         use_exgrpo=args.use_exgrpo,
         exgrpo_replay_size=args.exgrpo_replay_size,
         exgrpo_replay_fraction=args.exgrpo_replay_fraction,
+        exgrpo_persist=not args.no_exgrpo_persist,
+        exgrpo_replay_path=args.exgrpo_replay_path,
         status_dir=args.status_dir,
         live_status=not args.no_live_status,
         debug_round=args.debug_round,

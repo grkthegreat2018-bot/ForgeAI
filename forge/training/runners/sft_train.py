@@ -773,6 +773,27 @@ def collate_batch(batch: list[dict], pad_id: int, device: str) -> tuple[torch.Te
             if teacher_logp is not None else None)
 
 
+def _apply_reward_weights(
+        reward_weights: torch.Tensor | None,
+        sample_weights: torch.Tensor | None = None) -> torch.Tensor | None:
+    """Apply per-example rewards exactly once, combined with sample weights.
+
+    Canonical reward-weighted datasets are normalized before they are written
+    (see scripts/finetune_proposer.py). For legacy unnormalized data, keep the
+    historical mean=1 microbatch rescale only when the batch has more than one
+    row. At batch size 1 that rescale is exactly ``w / w == 1`` and erases the
+    reward, so the dataset weight is trusted as-is.
+    """
+    if reward_weights is None:
+        return sample_weights
+    rw = reward_weights
+    if rw.numel() > 1:
+        rw = rw / rw.mean().clamp(min=1e-8)
+    if sample_weights is not None:
+        return sample_weights * rw
+    return rw
+
+
 # ── Training loop ────────────────────────────────────────────────────────────
 
 def compute_loss(model, input_ids, labels, attn_mask,
@@ -2610,18 +2631,7 @@ def main():
                 # High-reward trajectories get more weight, low-reward get less.
                 # reward_weights is None unless the batch carries non-default
                 # rewards (collate decides on CPU — no per-step GPU sync).
-                rw = reward_weights
-                if rw is not None:
-                    rw = rw / rw.mean().clamp(min=1e-8)  # normalize mean=1
-                    if sw is not None:
-                        sw = sw * rw  # combine with easy-sample weights
-                    else:
-                        sw = rw
-                    rw = rw / rw.mean().clamp(min=1e-8)  # normalize mean=1
-                    if sw is not None:
-                        sw = sw * rw  # combine with easy-sample weights
-                    else:
-                        sw = rw
+                sw = _apply_reward_weights(reward_weights, sw)
 
                 # ── FreeToken 3-stage pipeline (R&D round 14) ──
                 # With overlap optimizer (cpu_offload + double_buffer/freetoken):

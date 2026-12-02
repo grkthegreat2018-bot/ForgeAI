@@ -71,6 +71,7 @@ import numpy as np
 
 from .database import FindingsDB
 from .mutator import Mutator, MixProposer
+from .proposer_base import resolve_proposer_base
 from .scout import _Welford
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -199,9 +200,9 @@ class CodeEvolveConfig:
                                                # (False: subprocess/eval)
     resume: bool = True                        # seed from prior best for
                                              # this target (same db)
-    model_id: str | None = None                # default: ported
-                                               # proposer_mla_moe dir,
-                                               # else harness QWEN_CODER
+    model_id: str | None = None                # default: canonical LFM3
+                                               # Forge proposer checkpoint
+                                               # (see proposer_base.py)
     proposer_device: str = "cuda"
     proposer_backend: str = "forge"            # "forge" | "ov" (OpenVINO
                                              # GenAI server — NPU/CPU
@@ -517,15 +518,14 @@ class OvEngine:
 class LLMProposer:
     """Brand-new implementations from a coder model.
 
-    Default: Qwen/Qwen2.5-Coder-3B-Instruct when in the HF cache — the
-    A5 gate-rate head-to-head (results/proposer_bench*.json) measured
-    100% valid / 100% syntax vs LFM3-fq's 33% / 50%. Fallback order:
-    research/checkpoints/lfm3_1p7b_cc_fq then lfm3_1p7b_cc (LFM3-1.7B
-    Claude-Code finetune, ForgeQuant int4-packed, ~1.4GB) — chat-
-    template prompts with a code-fence prefill (`<think></think>
-    ```python`) so output is verbatim code. The old ported-Qwen dirs
-    are ARCHIVED (verbatim-copy + parse-failure history) — see
-    _model_id for the resolution order.
+    Default: the canonical LFM3 Forge checkpoint shared with RSI LoRA
+    training — research/checkpoints/lfm3_1p7b_cc_fq, then lfm3_1p7b_cc.
+    Raw Qwen/Qwen2.5-Coder-3B-Instruct can still be passed explicitly,
+    but is never the implicit default: on the transformers fallback it
+    cannot hot-swap ForgeAI LoRA adapters, so defaulting to it while the
+    hone trains LFM3 adapters makes the RSI loop a silent placebo. The
+    old ported-Qwen dirs remain archived (verbatim-copy + parse-failure
+    history). See forge/evolution/proposer_base.py.
 
     Local checkpoint dirs try ForgeEngine first (same arch → batched
     generate_batch ~4x); other archs fall back to transformers
@@ -762,31 +762,12 @@ class LLMProposer:
 
     @property
     def _model_id(self) -> str:
-        if self.cfg.model_id:
-            return self.cfg.model_id
-        # Default proposer: Qwen2.5-Coder-3B-Instruct — the A5 gate-rate
-        # head-to-head (results/proposer_bench*.json) measured 100%
-        # valid / 100% syntax on the 12-prompt grid vs LFM3-fq's
-        # 33% / 50%.  Preferred ONLY when already in the HF cache
-        # (snap_dir is a pure local check — no implicit download); the
-        # local LFM3 checkpoints stay the offline fallback, and the old
-        # ported-Qwen dir stays ARCHIVED (verbatim-copy + parse-failure
-        # history — do not re-add it as a fallback).
-        qwen = "Qwen/Qwen2.5-Coder-3B-Instruct"
-        try:
-            from forge.exp.harness import snap_dir
-            snap_dir(qwen)
-            return qwen
-        except Exception:
-            pass
-        for d in ("lfm3_1p7b_cc_fq", "lfm3_1p7b_cc"):
-            p = ROOT / "research" / "checkpoints" / d
-            if (p / "forge_convert.json").exists():
-                return str(p)
-        raise FileNotFoundError(
-            "no proposer model found: cache Qwen/Qwen2.5-Coder-3B-"
-            "Instruct, convert research/checkpoints/lfm3_1p7b_cc_fq, "
-            "or pass --model <dir|hf-id>")
+        # One resolver for runtime generation and RSI adapter training.
+        # Raw cached Qwen is intentionally not the implicit default: the
+        # HF generation branch cannot hot-swap ForgeAI LoRA adapters, so
+        # selecting it here while finetune_proposer trains LFM3 silently
+        # decouples the hone from deployment. Explicit --model still wins.
+        return resolve_proposer_base(self.cfg.model_id)
 
     def _engine(self):
         """(kind, obj, lock) — cached across LLMProposer instances so all
@@ -2264,8 +2245,9 @@ class CodeEvolve:
         self._family = None
         self._family_island = 0
         self._family_prompt = ""
-        self._family_ph = None
-        self._seen_ops: set[tuple] = set()      # (parent_h, op_sig)
+        self._family_ph = None          # evaluated prompt-parent hash
+        self._family_dedupe_h = None    # mutator-source hash for op dedupe
+        self._seen_ops: set[tuple] = set()      # (mutator_src_h, op_sig)
         # eval pool (created lazily in run)
         self._epool = None
         self._inc_cache: tuple | None = None    # (inc_h, scores, eval_n)
@@ -3566,7 +3548,14 @@ class CodeEvolve:
         src = basin["code"]
         self._family_island = basin["island"]
         self._family_prompt = basin["prompt"]
-        self._family_ph = _norm_hash(src)
+        src_h = _norm_hash(src)
+        # The basin source itself is only a mutator parent: it is queued,
+        # not evaluated. Use its hash to dedupe (source, op) work, but
+        # attribute children to the evaluated parent that conditioned the
+        # basin prompt whenever the emitter supplied one. Mixing those two
+        # hashes made export_sft compare against a nonexistent parent.
+        self._family_dedupe_h = src_h
+        self._family_ph = basin.get("parent_h") or src_h
         self._mutator._last_adapter = basin.get("adapter")
         # Cross LLM basins with the incumbent — the most useful
         # recombination available for free.
@@ -3589,6 +3578,9 @@ class CodeEvolve:
             parent, insp, primed=False, shots=shots)
         self._family_ph = (_norm_hash(parent) if parent
                            else _norm_hash(src))
+        # Island families mutate the same program the prompt conditioned
+        # on, so the dedupe key and attribution hash intentionally agree.
+        self._family_dedupe_h = self._family_ph
         self._family = self._mutator.mutants_for(
             src, insp, max_family=self.cfg.fanout,
             seed_base=self._eval_n + len(self._seen_ops))
@@ -3610,8 +3602,8 @@ class CodeEvolve:
 
     def _propose_basin(self):
         """One evaluable candidate per call from the current family —
-        uniqueness by construction via (parent_h, op_sig), plus the
-        global norm-hash gate for cross-parent collisions. When the
+        uniqueness by construction via (mutator_source_h, op_sig), plus
+        the global norm-hash gate for cross-parent collisions. When the
         enumeration runs dry and the LLM emitter is live, BLOCK for a
         basin parent — the producer is the constraint, patience is not."""
         import queue as _q
@@ -3643,7 +3635,7 @@ class CodeEvolve:
             if self._family_from_basin:
                 self._basin_last_good = time.time()
             sig, code = item
-            key = (self._family_ph, sig)
+            key = (self._family_dedupe_h, sig)
             if key in self._seen_ops:
                 continue
             if len(self._seen_ops) > 50000:
@@ -4455,7 +4447,10 @@ def export_sft(db_path: str, out_path: str,
     """SFT examples for the proposer: every evaluated child that
     outscored its own parent emits {prompt, completion}. Rows logged
     after the prompt column landed carry the real prompt; older rows
-    get a template reconstruction from the parent program."""
+    get a template reconstruction from the parent program. Legacy basin
+    rows can point at an unevaluated mutator-source hash; those recover
+    the evaluated prompt parent from the prompt itself rather than
+    comparing against an unrelated target champion."""
     import sqlite3
     conn = sqlite3.connect(db_path)
     cols = {r[1] for r in conn.execute("PRAGMA table_info(code_programs)")}
@@ -4465,15 +4460,13 @@ def export_sft(db_path: str, out_path: str,
            " FROM code_programs WHERE ok=1 AND code IS NOT NULL")
     rows = conn.execute(sel).fetchall()
     by_hash: dict[str, tuple[str, str, float]] = {}
-    best_by_target: dict[str, tuple] = {}
     for r in rows:
         tgt, code, h, _ph, s = r[:5]
         if s is None:
             continue
         if h and (h not in by_hash or s > by_hash[h][2]):
             by_hash[h] = (tgt, code, float(s))
-        if tgt not in best_by_target or s > best_by_target[tgt][2]:
-            best_by_target[tgt] = (code, h, float(s))
+    hash_by_ent = {ent: h for h, ent in by_hash.items()}
     spec_cache: dict[str, Target] = {}
 
     def _spec(tgt: str):
@@ -4484,6 +4477,41 @@ def export_sft(db_path: str, out_path: str,
                 spec_cache[tgt] = None
         return spec_cache[tgt]
 
+    def _prompt_parent(tgt: str, prompt: str | None):
+        """Evaluated parent identified by the logged prompt, or None.
+
+        The Candidate line carries the first 8 chars of the parent's
+        normalized hash (it is what sft_train dedup relies on). Older
+        prompts predate that line but still embed the parent under
+        '# Current best'; hash that fenced program exactly. Both checks
+        are confined to evaluated rows for the same target.
+        """
+        if not prompt:
+            return None
+        m = re.search(r"(?m)^# Candidate:\s*([0-9a-fA-F]{8,16})\b",
+                      prompt)
+        if m:
+            tag = m.group(1).lower()
+            matches = [ent for h, ent in by_hash.items()
+                       if ent[0] == tgt and h.lower().startswith(tag)]
+            if len(matches) == 1:
+                return matches[0]
+            exact = [ent for ent in matches
+                     if ent[1].strip() and ent[1].strip() in prompt]
+            if len(exact) == 1:
+                return exact[0]
+        pos = prompt.find("# Current best")
+        if pos >= 0:
+            fs = prompt.find("```python\n", pos)
+            if fs >= 0:
+                start = fs + len("```python\n")
+                end = prompt.find("\n```", start)
+                if end > start:
+                    ent = by_hash.get(_norm_hash(prompt[start:end]))
+                    if ent is not None and ent[0] == tgt:
+                        return ent
+        return None
+
     n = 0
     tmp = str(out_path) + ".tmp"          # atomic: killed runs never
     with open(tmp, "w", encoding="utf-8") as f:   # leave a corrupt file
@@ -4493,12 +4521,18 @@ def export_sft(db_path: str, out_path: str,
             if s is None:
                 continue
             par = by_hash.get(ph or "")
+            if par is not None and par[0] != tgt:
+                par = None             # cross-target hash collision/reuse
             if par is None:
-                # Basin-mode parents were never evaluated — fall back
-                # to the target's best ≠ the child (see export_pairs).
-                best = best_by_target.get(tgt)
-                if best and best[1] != h:
-                    par = (tgt, best[0], best[2])
+                # Legacy basin rows named the queued mutator source as
+                # parent, but that source was never evaluated. The real
+                # comparison parent is the evaluated program embedded in
+                # (and hashed into) the generation prompt. A target-wide
+                # "best" is not a valid substitute: after the child wins
+                # it IS that best, making the fallback impossible by
+                # construction, and even before then it is not the program
+                # the proposer was asked to improve.
+                par = _prompt_parent(tgt, prompt)
             if not (par and par[0] == tgt and float(s) > par[2]):
                 continue
             if not prompt:
@@ -4513,7 +4547,8 @@ def export_sft(db_path: str, out_path: str,
                 # inject it after line 1 so the row survives sft_train's
                 # prompt[:200] dedup (parent hash is unique per chain).
                 first, _, rest = prompt.partition("\n")
-                prompt = (first + f"\n# Candidate: {(ph or '')[:8]}\n"
+                par_h = hash_by_ent.get(par, ph or "")
+                prompt = (first + f"\n# Candidate: {par_h[:8]}\n"
                           + rest)
             # canonical sft_train row: prompt/response. The response
             # must match the DECODE mode the prompt sets up: primed
@@ -4524,8 +4559,13 @@ def export_sft(db_path: str, out_path: str,
             # verbatim as a prefix, strip it to get the true body.
             body = None
             primed_prompt = False
-            if "```python" in prompt:
-                tail = prompt.rsplit("```python", 1)[1]
+            if "```python\n" in prompt:
+                # Match a real fence OPENER only. Bare "```python" also
+                # occurs in the unprimed instruction ("inside one
+                # ```python code block"), and treating that prose as the
+                # prime makes every unprimed row look like a mismatched
+                # body continuation. Same fence-opener rule as _wrap().
+                tail = prompt.rsplit("```python\n", 1)[1]
                 if "```" not in tail and tail.strip():
                     primed_prompt = True
                     ptxt = tail.strip()

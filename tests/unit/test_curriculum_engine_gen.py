@@ -240,9 +240,79 @@ class TestSolveTasksBatch:
         assert "def solve(n: int)" in prompt
         assert prompt.endswith("<|im_start|>assistant\n```python\n")
 
+    def test_retry_records_actual_round_and_post_strip_completion(self, tmp_path):
+        first = "```python\ndef solve(n):\n    return n\n```"
+        second = "```python\ndef solve(n):\n    return n + 1\n```"
+        batches = [[first], [second]]
+
+        def fake_generate_batch(prompts, **_kwargs):
+            return batches.pop(0)
+
+        cur = _make_curriculum(tmp_path, engine=MagicMock())
+        cur._generate_batch = fake_generate_batch
+        results = cur.solve_tasks_batch(self._tasks()[:1])
+
+        assert batches == []
+        attempts = results[0][1]["attempts"]
+        assert [a["round"] for a in attempts] == [0, 1]
+        assert [a["completion"] for a in attempts] == [first, second]
+        assert [a["success"] for a in attempts] == [False, True]
+
+    def test_stop_callback_marks_results_stopped_early(self, tmp_path):
+        wrong = "```python\ndef solve(n):\n    return n\n```"
+        batches = [[wrong]]
+
+        def fake_generate_batch(prompts, **_kwargs):
+            return batches.pop(0)
+
+        cur = _make_curriculum(tmp_path, engine=MagicMock())
+        cur._generate_batch = fake_generate_batch
+        cur.stop_callback = lambda: True
+        results = cur.solve_tasks_batch(self._tasks()[:1])
+
+        assert results[0][1]["stopped_early"] is True
+        assert results[0][1]["rounds_used"] == 1
+        assert batches == []  # no retry generation ran after the stop
+
     def test_empty_task_list(self, tmp_path):
         cur = _make_curriculum(tmp_path, engine=MagicMock())
         assert cur.solve_tasks_batch([]) == []
+
+
+class TestAssembleSolutionExtraction:
+    def _goal_task(self, cur):
+        return cur._to_goal_task(ProposedTask(
+            id="extract", domain="math", difficulty="easy",
+            description="add one", signature="(n: int) -> int",
+            test_cases=[{"args": (1,), "expected": 2}],
+        ))
+
+    def test_fenced_full_function_reply_extracted(self, tmp_path):
+        cur = _make_curriculum(tmp_path, engine=MagicMock())
+        reply = "```python\ndef solve(n: int) -> int:\n    return n + 1\n```"
+        assembled = cur._assemble_solution(
+            self._goal_task(cur), "unused prompt", reply)
+
+        assert "```" not in assembled
+        assert assembled.count("def solve") == 1
+        ns = {}
+        exec(assembled, ns)
+        assert ns["solve"](1) == 2
+
+    def test_bonsai_fenced_full_function_reply_extracted(self, tmp_path):
+        """BonsaiCurriculum uses the same chat-reply extraction contract."""
+        from scripts.selfplay_bonsai import BonsaiCurriculum
+        cur = BonsaiCurriculum(object(), device="cpu",
+                               task_queue_dir=str(tmp_path))
+        reply = "```python\ndef solve(n: int) -> int:\n    return n + 1\n```"
+        assembled = cur._assemble_solution(
+            self._goal_task(cur), "unused prompt", reply)
+
+        assert "```" not in assembled
+        assert assembled.count("def solve") == 1
+        ns = {}
+        exec(assembled, ns)
+        assert ns["solve"](1) == 2
 
 
 class TestStripReply:
@@ -476,3 +546,148 @@ class TestInfiniteGoals:
         out = cur._avoid_hint(domain="math", n=4)
         assert "Do NOT repeat" in out
         assert "math task alpha" in out and "strings task beta" in out
+
+
+class TestTaskBankPersistence:
+    SPEC = """```python
+# Task: add one to n
+def solve(n: int) -> int:
+    return n + 1
+
+# solve(1) == 2
+# solve(2) == 3
+```"""
+
+    def test_instance_ids_unique_and_both_tasks_persist(self, tmp_path):
+        """Two curriculum instances sharing one queue must not overwrite
+        each other's counter-derived task file."""
+        cur1 = _make_curriculum(tmp_path)
+        cur2 = _make_curriculum(tmp_path)
+        t1 = cur1._parse_proposal(self.SPEC, "math", "easy", "induction")
+        t2 = cur2._parse_proposal(self.SPEC, "math", "easy", "induction")
+
+        assert t1 is not None and t2 is not None
+        assert t1.id != t2.id
+        assert t1.id.startswith("azr_math_easy_1_")
+        assert t2.id.startswith("azr_math_easy_1_")
+
+        cur1._save_task(t1)
+        cur2._save_task(t2)
+        assert (tmp_path / f"{t1.id}.json").exists()
+        assert (tmp_path / f"{t2.id}.json").exists()
+
+    def test_manual_id_collision_does_not_overwrite(self, tmp_path):
+        cur = _make_curriculum(tmp_path)
+        first = ProposedTask(
+            id="manual", domain="math", difficulty="easy",
+            description="first", signature="(n: int)",
+            test_cases=[{"args": (1,), "expected": 1}])
+        second = ProposedTask(
+            id="manual", domain="math", difficulty="easy",
+            description="second", signature="(n: int)",
+            test_cases=[{"args": (1,), "expected": 1}])
+        cur._save_task(first)
+        cur._save_task(second)
+
+        assert second.id != "manual"
+        import json
+        saved_first = json.loads((tmp_path / "manual.json").read_text())
+        assert saved_first["description"] == "first"
+        assert (tmp_path / f"{second.id}.json").exists()
+
+    def test_resume_generation_does_not_overwrite_legacy_counter_file(self, tmp_path):
+        """A legacy counter-only bank entry survives load+generate resume;
+        the fresh task keeps the readable stem but adds a unique suffix."""
+        import json
+        legacy = {
+            "id": "azr_math_easy_1", "domain": "math", "difficulty": "easy",
+            "description": "legacy task", "signature": "(n: int)",
+            "test_cases": [{"args": [1], "expected": 1}],
+        }
+        legacy_path = tmp_path / "azr_math_easy_1.json"
+        legacy_path.write_text(json.dumps(legacy), encoding="utf-8")
+
+        cur = _make_curriculum(tmp_path)
+        cur.load_queue()
+        fresh = cur._parse_proposal(self.SPEC, "math", "easy", "induction")
+        cur._save_task(fresh)
+
+        assert fresh.id != "azr_math_easy_1"
+        assert fresh.id.startswith("azr_math_easy_1_")
+        assert json.loads(legacy_path.read_text())["description"] == "legacy task"
+        assert (tmp_path / f"{fresh.id}.json").exists()
+
+    def test_sidecar_names_never_load_as_tasks(self, tmp_path):
+        """validated_descriptions/external_cursor are queue sidecars even
+        if their JSON happens to be task-shaped."""
+        import json
+        payload = {
+            "id": "sidecar_shaped", "domain": "math", "difficulty": "easy",
+            "description": "not a task", "signature": "(n: int)",
+            "test_cases": [{"args": [1], "expected": 1}],
+        }
+        for name in ("validated_descriptions.json", "external_cursor.json"):
+            (tmp_path / name).write_text(json.dumps(payload), encoding="utf-8")
+        cur = _make_curriculum(tmp_path)
+        cur.load_queue()
+        assert cur._task_queue == []
+
+    def test_duplicate_ids_on_load_are_skipped_loudly(self, tmp_path, capsys):
+        import json
+        payload = {
+            "id": "dup", "domain": "math", "difficulty": "easy",
+            "description": "dup task", "signature": "(n: int)",
+            "test_cases": [{"args": [1], "expected": 1}],
+        }
+        (tmp_path / "azr_a.json").write_text(json.dumps(payload), encoding="utf-8")
+        (tmp_path / "azr_b.json").write_text(json.dumps(payload), encoding="utf-8")
+        cur = _make_curriculum(tmp_path)
+        cur.load_queue()
+
+        assert len(cur._task_queue) == 1
+        assert "duplicate task ids" in capsys.readouterr().out
+
+    def test_seen_state_loads_in_constructor_for_propose_only(self, tmp_path):
+        """Propose-only runs never call load_queue; cross-run clone state
+        must already be present after construction."""
+        import json
+        (tmp_path / "seen_descriptions.json").write_text(
+            json.dumps(["return the number of even digits in n"]),
+            encoding="utf-8")
+        (tmp_path / "seen_fingerprints.json").write_text(
+            json.dumps(["fp:deadbeef"]), encoding="utf-8")
+
+        cur = _make_curriculum(tmp_path)
+        assert cur._is_seen_description(
+            "Return the number of even digits in n.") is True
+        assert "fp:deadbeef" in cur._seen_fingerprints
+
+        # The loop's deliberate per-epoch reset operates on the in-memory
+        # mirror; constructor-time loading does not reinsert it later.
+        cur._seen_descriptions = set()
+        cur._seen_desc_tokens = []
+        assert cur._is_seen_description(
+            "Return the number of even digits in n.") is False
+
+    def test_malformed_seen_sidecars_do_not_crash_constructor(self, tmp_path):
+        (tmp_path / "seen_descriptions.json").write_text(
+            "{not json", encoding="utf-8")
+        (tmp_path / "seen_fingerprints.json").write_text(
+            "{not json", encoding="utf-8")
+        cur = _make_curriculum(tmp_path)
+        assert cur._seen_descriptions == set()
+        assert cur._seen_fingerprints == set()
+
+    def test_state_sidecar_writes_are_valid_json_without_temp_leftovers(self, tmp_path):
+        import json
+        cur = _make_curriculum(tmp_path)
+        cur._seen_descriptions.add("write me")
+        cur._seen_fingerprints.add("fp:write")
+        cur._save_seen_descriptions()
+        cur._prompt_scores = {"fp:write": {"n": 1, "wins": 1}}
+        cur._save_prompt_scores()
+
+        assert json.loads((tmp_path / "seen_descriptions.json").read_text()) == ["write me"]
+        assert json.loads((tmp_path / "seen_fingerprints.json").read_text()) == ["fp:write"]
+        assert json.loads((tmp_path / "prompt_scores.json").read_text()) == cur._prompt_scores
+        assert list(tmp_path.glob("*.tmp")) == []

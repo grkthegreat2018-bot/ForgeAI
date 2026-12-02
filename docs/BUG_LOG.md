@@ -1024,3 +1024,33 @@ kernel site.
   counts PHASE-epoch markers in the child log, respawns from the newest
   durable `ForgeLM_<TAG>_SP*.safetensors`, aborts after N zero-epoch
   chunks. Overnight runs should ALWAYS go through it.
+
+
+## 2026-12-01 - Bonsai self-play parsed few-shot examples instead of model replies
+- **Symptom:** `bsp1` validation collapsed: raw Bonsai proposals were format-perfect, yet 6/8 domains yielded zero valid tasks; the run stopped at 8/24 epochs with only 3 SFT pairs, and exported tasks included exact `_PROPOSE_EXAMPLE_BANK` few-shot examples rather than new Bonsai-generated tasks.
+- **Root Cause:** `InfiniteCurriculum.propose_tasks` treated generations as raw completions whenever `engine is None` and concatenated `prompt + completion` before parsing. Bonsai is API chat-backed but has `engine=None`; because `CHAT_PROPOSE_PROMPT` embeds a fenced few-shot example, `_parse_proposal`'s first `_RE_PYTHON_BLOCK.search()` matched the prompt example instead of Bonsai's reply.
+- **Resolution:** Added `completion_is_reply` and `_proposal_full_code()` to `InfiniteCurriculum`: chat/API replies are parsed alone, while true raw-completion paths still concatenate the prompt. `BonsaiCurriculum` now sets `completion_is_reply=True`. Added regression tests `test_completion_reply_mode_uses_model_block_not_prompt_example` and `test_bonsai_curriculum_marks_completions_as_replies`; post-fix smoke: algorithms 4/4 valid, 3/4 solved/exported in 118.7s. Also added proposal reject-count instrumentation (`last_reject_counts`, per-epoch `proposed_attempted`/`proposal_yield`/`reject_counts`) and `--task-queue-dir` isolation.
+
+## 2026-12-01 - Verify harness generated invalid Python for string-valued tests
+- **Symptom:** every medium-effort strings solver attempt failed verification with `SyntaxError: invalid syntax`, even when the emitted solution itself was valid Python.
+- **Root Cause:** `InfiniteCurriculum._build_verify_script` interpolated repr-formatted test arguments into a single-quoted assert message: `'solve('aabbcc') failed'`. Any string-valued test argument therefore terminated the outer quote and made the generated verification script syntactically invalid before the candidate could run.
+- **Resolution:** assert messages are now emitted through `repr(...)`, so nested quotes are escaped correctly. Added regression test `test_verify_script_quotes_string_test_args_in_assert_message`; after the fix, the five banked strings tasks solved 5/5 in 19.2s with medium-effort Bonsai. The pre-fix strings 0/5 results are harness artifacts, not model-quality measurements.
+## 2026-12-01 - RSI loop all-demote epochs from the wrong promotion gate
+- **Symptom:** every GRPO epoch demoted its candidate because fast_eval quality tied around 0.72 even when coding behavior changed; directory checkpoints also forced a 45-50s engine reload after demotion.
+- **Root Cause:** fast_eval measures chat/QA categories rather than the algorithmic-coding skill GRPO trains, and its weight-swap loader rejected HF-style checkpoint directories instead of resolving model.safetensors.
+- **Resolution:** added _coding_evaluate with a frozen held-out coding pool, paired sampling, zero retries, and a separate coding promotion margin; directory checkpoints now resolve to their inner model.safetensors for in-place swaps. Regression coverage: frozen-pool loader and coding-eval tests in tests/unit/test_grpo_rsi_mode.py.
+
+## 2026-12-01 - GRPO collapse accounting and degenerate all-pass groups corrupted training signal
+- **Symptom:** Advantage Collapse Rate could report impossible values such as 200%, and all-pass correctness-only groups either consumed train steps with zero advantage or were incorrectly reshaped by length bonuses.
+- **Root Cause:** ACR divided collapsed groups by optimizer steps rather than total groups; correctness-only all-pass groups were treated as informative even though they carry no relative learning signal, and dead-sample filtering reassigned the filtered batch inside a conditional that only ran for rollouts with a sample index.
+- **Resolution:** GRPOStats.total_groups is now the ACR denominator; correctness-only all-pass groups are dropped before training; dead-sample filtering applies unconditionally. Regression coverage: ExGRPO/ACR/group-filter tests in tests/unit/test_grpo_rsi_mode.py.
+
+## 2026-12-01 - External RSI task pool contaminated by frontier backlog
+- **Symptom:** --task-source external runs could still consume model-proposed disk-backlog tasks, mixing frontier requeue supply into the external frozen pool.
+- **Root Cause:** frontier backlog requeue ran unconditionally instead of only for model-generated task sources.
+- **Resolution:** requeue is gated on task_source == "model" so external-pool experiments stay clean and attributable.
+
+## 2026-12-01 - STOP-requested GRPO cleanup could fail before releasing training state
+- **Symptom:** the interrupt path in _grpo_train could raise UnboundLocalError for gc while cleaning up, risking a partial orphan candidate write or unreleased CUDA state.
+- **Root Cause:** gc was imported as a function-local name after a branch that already attempted gc.collect(), making Python treat it as local for the whole function.
+- **Resolution:** the cleanup path uses the module-level import consistently; regression test test_stop_requested_grpo_writes_no_orphan_candidate verifies STOP writes no orphan candidate.

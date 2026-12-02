@@ -2,8 +2,8 @@
 proposer on its own verified wins — recursive self-improvement loop.
 
 Round structure:
-  1. CodeEvolve on every target (proposer=basin: async Qwen basin
-     emitter + deterministic mutator fan-out + persistent eval pool)
+  1. CodeEvolve on every target (proposer=basin: async canonical-proposer
+     basin emitter + deterministic mutator fan-out + persistent eval pool)
   2. export_sft() -> every verified child>parent pair becomes a
      prompt->improved-code SFT row (the true task distribution)
   3. finetune_proposer --mode lora -> tagged adapters + router
@@ -87,6 +87,8 @@ def _finetune(args, sft_path: str, n_rows: int) -> bool:
     """LoRA-mode hone: tagged adapters per target + router. Runs in a
     subprocess (own CUDA context); the evolve engine's proposer picks
     the new adapters up next round via the registry."""
+    from forge.evolution.proposer_base import resolve_proposer_base
+    base = resolve_proposer_base(getattr(args, "model", None))
     cmd = [
         sys.executable, str(ROOT / "scripts" / "finetune_proposer.py"),
         "--db", args.db, "--data", sft_path, "--force-export",
@@ -98,8 +100,7 @@ def _finetune(args, sft_path: str, n_rows: int) -> bool:
         "--seq-len", str(args.seq_len),
         "--ram-limit", "96",
     ]
-    if args.model:
-        cmd += ["--base", args.model]
+    cmd += ["--base", base]
     if args.proposer_quantize:
         cmd += ["--proposer-quantize", args.proposer_quantize]
     print(f"[rsi] honing proposer: {n_rows} SFT rows -> {args.lora_root}",
@@ -195,6 +196,19 @@ def main() -> int:
                     help="evals per genome window before fitness is "
                          "recorded and the next genome sampled")
     args = ap.parse_args()
+
+    # Resolve once at campaign start: every target's runtime proposer and
+    # every hone subprocess then use the exact same artifact, and a missing
+    # canonical checkpoint fails before the campaign burns eval budget.
+    # Explicit --model still wins verbatim (raw-HF LoRA incompatibility is
+    # rejected later by finetune_proposer's forge_convert contract).
+    if args.proposer != "mut" or args.train:
+        try:
+            from forge.evolution.proposer_base import resolve_proposer_base
+            args.model = resolve_proposer_base(args.model)
+        except FileNotFoundError as e:
+            print(f"[rsi] {e}", flush=True)
+            return 2
 
     from forge.evolution.code_evolve import (
         CodeEvolve, CodeEvolveConfig, export_sft)

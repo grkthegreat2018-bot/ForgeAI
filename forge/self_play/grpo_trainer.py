@@ -31,8 +31,13 @@ Usage:
 
 from __future__ import annotations
 
+import contextlib
+import json
 import math
+import os
+import tempfile
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import torch
 import torch.nn.functional as F
@@ -128,6 +133,76 @@ class ExGRPOReplayBuffer:
                         break
             picked.append(pool.pop(i))
         return picked
+
+    def as_dict(self) -> dict:
+        """JSON-serializable snapshot of the buffer."""
+        return {
+            "schema": "exgrpo_replay_v1",
+            "capacity": self.capacity,
+            "entries": [dict(e) for e in self.entries],
+        }
+
+    def save(self, path: str | os.PathLike) -> None:
+        """Persist atomically — a stopped RSI process must not leave a
+        half-written replay file that poisons the next run."""
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{p.name}.", suffix=".tmp", dir=str(p.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(self.as_dict(), f, separators=(",", ":"))
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_name, p)
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+            raise
+
+    @classmethod
+    def load(cls, path: str | os.PathLike,
+             capacity: int | None = None) -> "ExGRPOReplayBuffer":
+        """Load a replay snapshot, validating and recomputing entry values.
+
+        Values are recomputed rather than trusted so stale/corrupt files
+        cannot smuggle in priority inflation. Capacity eviction and prompt
+        dedupe reuse the normal add() path.
+        """
+        p = Path(path)
+        if p.stat().st_size > 256 * 1024 * 1024:
+            raise ValueError(f"ExGRPO replay file too large: {p}")
+        payload = json.loads(p.read_text(encoding="utf-8"))
+        if payload.get("schema") != "exgrpo_replay_v1":
+            raise ValueError(f"unsupported ExGRPO replay schema in {p}")
+        entries = payload.get("entries")
+        if not isinstance(entries, list):
+            raise ValueError(f"malformed ExGRPO replay entries in {p}")
+        buf = cls(capacity=capacity or int(payload.get("capacity") or 512))
+        for e in entries:
+            if not isinstance(e, dict):
+                continue
+            prompt = e.get("prompt")
+            completions = e.get("completions")
+            rewards = e.get("rewards")
+            entropy = e.get("entropy", 0.0)
+            if (not isinstance(prompt, str)
+                    or not isinstance(completions, list)
+                    or not isinstance(rewards, list)
+                    or len(completions) != len(rewards)
+                    or len(completions) < 2):
+                continue
+            try:
+                comps = [str(x) for x in completions]
+                rews = [float(x) for x in rewards]
+                ent = float(entropy)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(ent):
+                continue
+            buf.add(prompt, comps, rews, ent)
+        return buf
 
 
 @dataclass
@@ -291,6 +366,7 @@ class GRPOStats:
     kl_divergences: list[float] = field(default_factory=list)
     policy_losses: list[float] = field(default_factory=list)
     advantage_collapse_count: int = 0  # ACR numerator
+    total_groups: int = 0              # ACR denominator (groups, not train steps)
     sign_advantage_groups: int = 0     # uniform-binary groups given A=2r−1
     # Advantage Collapse Rate (ACR): fraction of groups where all advantages ≈ 0
     # Alert if ACR > 0.3 (AVSPO paper)
@@ -327,9 +403,9 @@ class GRPOStats:
     def advantage_collapse_rate(self) -> float:
         """ACR = fraction of steps with collapsed advantages.
         Alert if > 0.3 (AVSPO)."""
-        if self.total_steps == 0:
+        if self.total_groups == 0:
             return 0.0
-        return self.advantage_collapse_count / self.total_steps
+        return self.advantage_collapse_count / self.total_groups
 
 
 class GRPOTrainer:
@@ -438,6 +514,7 @@ class GRPOTrainer:
         advantages = [(r - baseline) / (std + 1e-8) for r in rewards]
 
         # Track advantage collapse (all advantages ≈ 0)
+        self.stats.total_groups += 1
         collapsed = all(abs(a) < 0.01 for a in advantages)
         if collapsed:
             self.stats.advantage_collapse_count += 1

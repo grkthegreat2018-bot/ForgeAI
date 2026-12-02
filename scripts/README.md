@@ -180,6 +180,7 @@ real tests live in `tests/`) · `download_`/`gen_` data pipelines ·
 | `ledger_audit.py` | Promotion-ledger audit (COMPETITIVE_AUDIT A11b): what fraction of evolution output ever got WIRED IN — run qua |
 | `rsi_evolve.py` | RSI campaign: evolve ForgeAI LLM-research kernels, then hone the proposer on its own verified wins — recursive |
 | `rsi_supervisor.py` | Supervised wrapper for the RSI self-play loop. A CUDA device-side assert (OOB gather / index_select) poisons t |
+| `selfplay_bonsai.py` | Managed Bonsai/llama-server AZR teacher pipeline. Supports coupled epochs, propose-only task-bank building, resumable solve-only batches, external-pool export, rich attempt logs, `<run>.STOP`, and automatic server startup/cleanup. Use `--solver-effort medium --solver-max-tokens 3072`; fixed-harness control run solved 37/50 banked tasks. |
 | `run_evolve.py` | ForgeEvolve runner — single entry point for all evolution runs. Driven by JSON configs in forge/evolution/conf |
 | `scout_loop.py` | Scout — lightweight goal-driven discovery loop (OpenEvolve-lite). Searches the existing ForgeEvolve domain spe |
 
@@ -220,6 +221,52 @@ real tests live in `tests/`) · `download_`/`gen_` data pipelines ·
 | `rescore_db.py` | ForgeEvolve DB rescore tool — re-evaluate discoveries with updated scoring. V2 (2026-08-25): Now uses domain J |
 | `run_external_eval.py` | Run external benchmarks against a Forge checkpoint (AUDIT A1). Produces the baseline/regression-gate report fo |
 | `verify_fix_e2e.py` | Post-fix verification: real Chub path (Kobold -> completions) + memory-growth check across repeated requests. |
+
+
+## Bonsai teacher-bank RSI workflow
+
+1. Build or extend the validated task bank. The driver owns llama-server and
+   cleans it up on normal exit; use `<run>.STOP` or `--max-minutes` to
+   interrupt cooperatively.
+
+   ```powershell
+   venv\Scripts\python.exe scripts\selfplay_bonsai.py --run bank1 --mode propose `
+     --epochs 40 --tasks-per-epoch 8 --propose-batch 8 `
+     --task-queue-dir results\selfplay_bonsai\state_bank1
+   ```
+
+2. Solve banked tasks in resumable batches. Medium reasoning is the current
+   measured default; it solved 37/50 fixed-harness tasks in the control run.
+
+   ```powershell
+   venv\Scripts\python.exe scripts\selfplay_bonsai.py --run bank1_solve --mode solve `
+     --solver-effort medium --solver-max-tokens 3072 --solve-batch 8 `
+     --task-queue-dir results\selfplay_bonsai\state_bank1
+   ```
+
+3. Export the bank for the student loop.
+
+   ```powershell
+   venv\Scripts\python.exe scripts\selfplay_bonsai.py --mode export-pool `
+     --task-queue-dir results\selfplay_bonsai\state_bank1 `
+     --pool-out results\selfplay_bonsai\bonsai_task_pool.json
+   ```
+
+4. Train the student on-policy with GRPO against that pool. The student must
+   re-solve the tasks; do not treat teacher solutions as GRPO episodes.
+
+   ```powershell
+   venv\Scripts\python.exe -m forge.self_play.infinite_loop `
+     --checkpoint <student.safetensors> --config <student-config> `
+     --task-source external --external-task-pool results\selfplay_bonsai\bonsai_task_pool.json `
+     --training-mode grpo --epochs 10
+   ```
+
+Artifacts: `<run>.jsonl` batch summaries, `<run>.attempts.jsonl` positive and
+negative task attempts, `<run>.sft.jsonl` verified positives, and
+`<run>.calls.jsonl` inference telemetry. Re-running solve mode skips completed
+`(task, solver configuration)` pairs; changing solver effort/token budget
+intentionally re-solves them.
 
 
 ## Uncategorized

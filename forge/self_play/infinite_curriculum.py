@@ -40,6 +40,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -745,6 +746,25 @@ def _json_default(o):
     return repr(o)
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write small state files crash-safely: temp file in the same
+    directory, flush+fsync, then atomic ``os.replace``."""
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 # ─── Generation tracer (debug rounds) ────────────────────────────────
 
 class GenTracer:
@@ -859,7 +879,8 @@ class InfiniteCurriculum:
                  task_queue_dir: str | None = None,
                  live_status=None,
                  engine=None,
-                 config_name: str = "forgelm_v2"):
+                 config_name: str = "forgelm_v2",
+                 completion_is_reply: bool = False):
         self.model = model
         self.tokenizer = tokenizer
         self.device = device
@@ -873,6 +894,7 @@ class InfiniteCurriculum:
         # are rendered in the GUI's canonical Jamba ChatML — the model is
         # chat-tuned, so raw completion prompts are off-distribution.
         self.engine = engine
+        self.completion_is_reply = completion_is_reply or engine is not None
         # Chat-format preset (e.g. "spark_x26_1p7b") — selects the turn
         # renderer in _render_chat so proposals use the model's trained
         # chat dialect instead of always Jamba ChatML.
@@ -920,6 +942,11 @@ class InfiniteCurriculum:
         # digits" are the same function → same fingerprint → reject).
         self._seen_fingerprints: set[str] = set()
         self._seen_fp_path = self.task_queue_dir / "seen_fingerprints.json"
+        # Propose-only operation never calls load_queue(); cross-run clone
+        # state must still be visible from construction. InfiniteSelfPlayLoop
+        # deliberately clears the in-memory description set at epoch start,
+        # so this does not undermine its per-epoch reset.
+        self._load_seen_descriptions()
 
         # Validated-task archive (OMNI-EPIC stepping-stone pool): every
         # description that passed validation lands here — the proposer's
@@ -968,6 +995,21 @@ class InfiniteCurriculum:
 
     # ─── Task Proposal ─────────────────────────────────────────────
 
+    @staticmethod
+    def _unique_task_id(stem: str) -> str:
+        """Return a readable task id that is unique across processes and
+        curriculum instances. The counter-only stem is kept for humans;
+        the random suffix is the collision barrier (task ids become file
+        names in the shared queue)."""
+        safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(stem)).strip("._")
+        safe = safe[:96].strip("._")
+        return f"{safe or 'task'}_{uuid.uuid4().hex[:16]}"
+
+    def _proposal_full_code(self, prompt: str, completion: str) -> str:
+        if self.completion_is_reply:
+            return completion
+        return prompt + completion
+
     def propose_tasks(self, domain: str = "algorithms",
                       n: int = 5,
                       difficulty: str | None = None,
@@ -1000,6 +1042,14 @@ class InfiniteCurriculum:
         proposed = 0
         parse_failed = 0
         validated_count = 0
+        reject_counts = {
+            "parse": 0,
+            "duplicate_description": 0,
+            "too_simple": 0,
+            "validation": 0,
+            "functional_clone": 0,
+            "saturated": 0,
+        }
 
         # Degeneration guard: if the model emits >MAX_CONSECUTIVE_FAILS parse
         # failures in a row, stop early (was looping 100 times producing
@@ -1009,6 +1059,10 @@ class InfiniteCurriculum:
         consecutive_fails = 0
 
         while proposed < n:
+            stop_cb = getattr(self, "stop_callback", None)
+            if stop_cb is not None and stop_cb():
+                print("  [Curriculum] stop requested — ending proposal phase")
+                break
             # Generate a batch of prompts
             current_batch = min(batch_size, n - proposed)
             prompts = []
@@ -1040,14 +1094,14 @@ class InfiniteCurriculum:
             # the prompt's open `def solve` stub (prompt + completion).
             for j, completion in enumerate(completions):
                 proposed += 1
-                full_code = (completion if self.engine is not None
-                             else prompts[j] + completion)
+                full_code = self._proposal_full_code(prompts[j], completion)
                 task = self._parse_proposal(full_code, domain, difficulty, mode)
                 if task is not None:
                     task.raw_output = full_code
 
                 if task is None:
                     parse_failed += 1
+                    reject_counts["parse"] += 1
                     consecutive_fails += 1
                     with contextlib.suppress(OSError):
                         print(f"  [Curriculum] Task {proposed}/{n}: PARSE FAILED")
@@ -1057,6 +1111,7 @@ class InfiniteCurriculum:
                         if self.live is not None:
                             self.live.curriculum_progress(
                                 proposed, validated_count, parse_failed)
+                        self.last_reject_counts = reject_counts
                         return valid_tasks
                     continue
 
@@ -1069,11 +1124,13 @@ class InfiniteCurriculum:
 
                 # Clone guard: reject tasks with descriptions we've already seen
                 if self._is_seen_description(task.description):
+                    reject_counts["duplicate_description"] += 1
                     print("    -> REJECTED (duplicate description — clone)")
                     continue
 
                 # Complexity filter: reject trivial tasks (push-limits mode)
                 if not self._is_complex_enough(task):
+                    reject_counts["too_simple"] += 1
                     print("    -> REJECTED (too simple)")
                     self._mark_description_seen(task.description)
                     continue
@@ -1085,6 +1142,7 @@ class InfiniteCurriculum:
                     # regardless of description wording.
                     fp = self._task_fp(task)
                     if fp is not None and fp in self._seen_fingerprints:
+                        reject_counts["functional_clone"] += 1
                         self._mark_description_seen(task.description)
                         print("    -> REJECTED (functional clone — same "
                               "outputs on probe inputs)")
@@ -1092,6 +1150,7 @@ class InfiniteCurriculum:
                     if fp is not None:
                         self._seen_fingerprints.add(fp)
                     if self.is_saturated(task):
+                        reject_counts["saturated"] += 1
                         print("    -> REJECTED (saturated prompt — "
                               ">=80% solve over 3+ attempts)")
                         continue
@@ -1105,6 +1164,7 @@ class InfiniteCurriculum:
                     self._note_validated(task)
                     print(f"    -> VALIDATED (conf={task.proposer_confidence})")
                 else:
+                    reject_counts["validation"] += 1
                     self._rejected_signatures.add(task.signature)
                     self._mark_description_seen(task.description)
                     print("    -> REJECTED (validation failed)")
@@ -1115,6 +1175,7 @@ class InfiniteCurriculum:
 
         # Final flush of seen descriptions to disk
         self._save_seen_descriptions()
+        self.last_reject_counts = reject_counts
         return valid_tasks
 
     def _render_chat(self, instruction: str,
@@ -1135,6 +1196,19 @@ class InfiniteCurriculum:
             config_name=self.config_name,
             thinking=(prefill is None))
         return rendered + prefill if prefill else rendered
+
+    def _training_prompt(self, prompt: str,
+                         prefill: str | None = None) -> str:
+        """Return the exact prompt text the solver rollout was conditioned on.
+
+        GRPO trains by concatenating prompt+completion directly, so storing
+        only the task description would optimize the wrong context. Engine
+        rollouts are conditioned on the fully rendered chat prompt; raw/local
+        fallbacks condition on the plain prompt plus any prefill.
+        """
+        if self.engine is not None:
+            return self._render_chat(prompt, prefill=prefill)
+        return prompt + (prefill or "")
 
     def _generate_batch(self, prompts: list[str],
                         min_tokens: int = _CHAT_MIN_SOLVE_TOKENS,
@@ -1412,8 +1486,8 @@ class InfiniteCurriculum:
 
     def _save_validated_descs(self) -> None:
         try:
-            self._validated_path.write_text(
-                json.dumps(self._validated_descs))
+            _atomic_write_text(self._validated_path,
+                               json.dumps(self._validated_descs))
         except OSError:
             pass
 
@@ -1491,7 +1565,7 @@ class InfiniteCurriculum:
 
         # Full code = prompt + completion (the model sees the stub and
         # completes it) in raw mode; just the reply in chat mode.
-        full_code = completion if self.engine is not None else prompt + completion
+        full_code = self._proposal_full_code(prompt, completion)
 
         # Parse the full code into a ProposedTask
         task = self._parse_proposal(full_code, domain, difficulty, mode)
@@ -1634,7 +1708,8 @@ class InfiniteCurriculum:
             signature = f"({params}) -> {ret_type}" if params else "() -> any"
 
             self._task_counter += 1
-            task_id = f"api_{domain}_{difficulty}_{self._task_counter}"
+            task_id = self._unique_task_id(
+                f"api_{domain}_{difficulty}_{self._task_counter}")
 
             task = ProposedTask(
                 id=task_id,
@@ -1734,9 +1809,10 @@ class InfiniteCurriculum:
             self._seen_descriptions.add(desc_key)
             self._task_counter += 1
             task = ProposedTask(
-                id=f"ext_{row.get('key') or self._task_counter}",
-                domain=domain,
-                difficulty=difficulty,
+                id=self._unique_task_id(
+                    f"ext_{row.get('key') or self._task_counter}"),
+                domain=row.get("domain") or domain,
+                difficulty=row.get("difficulty") or difficulty,
                 description=desc,
                 signature=row.get("signature") or "(...)",
                 solve_name=name,
@@ -1754,7 +1830,8 @@ class InfiniteCurriculum:
             out.append(task)
 
         try:
-            cursor_path.write_text(
+            _atomic_write_text(
+                cursor_path,
                 json.dumps({"pool": str(pool_path), "offset": i}))
         except OSError:
             pass
@@ -2367,7 +2444,8 @@ class InfiniteCurriculum:
         impl_match.group(1) if impl_match else ""
 
         self._task_counter += 1
-        task_id = f"azr_{domain}_{difficulty}_{self._task_counter}"
+        task_id = self._unique_task_id(
+            f"azr_{domain}_{difficulty}_{self._task_counter}")
 
         return ProposedTask(
             id=task_id,
@@ -2798,9 +2876,10 @@ class InfiniteCurriculum:
             args_str = ", ".join(repr(a) for a in tc["args"])
             expected_repr = repr(tc["expected"])
             lines.append("try:")
+            msg = repr(f"{task.solve_name}({args_str}) failed")
             lines.append(
                 f"    assert {task.solve_name}({args_str}) == "
-                f"{expected_repr}, '{task.solve_name}({args_str}) failed'")
+                f"{expected_repr}, {msg}")
             lines.append(f"    print('__TC{i}_{nonce:08x}_PASS__')")
             lines.append("except Exception as _e:")
             lines.append(
@@ -2941,8 +3020,9 @@ class InfiniteCurriculum:
 
             attempts.append({
                 "code": full_solution, "success": success,
+                "completion": completion,
                 "error": result.get("stderr", ""),
-                "round": 0, "sample": attempt,
+                "round": attempt, "sample": attempt,
                 "temperature": self.retry_policy.temperature_for_attempt(attempt),
             })
 
@@ -2965,6 +3045,7 @@ class InfiniteCurriculum:
             "attempts": attempts,
             "rounds_used": len(attempts),
             "best_quality": 1.0 if best_success else 0.0,
+            "solve_prompt": self._training_prompt(prompt, _CHAT_SOLVE_PREFILL),
         }
 
     def solve_tasks_batch(self, tasks: list[ProposedTask],
@@ -3014,13 +3095,14 @@ class InfiniteCurriculum:
         # a long-lived jailed interpreter — no per-test cold spawn), then
         # all fuzz checks for passers in a second map. Replaces the old
         # serial per-task verify→fuzz→retry chain.
-        def _score(entries):
+        def _score(entries, round_idx: int = 0):
             """entries: [(task_i, sample_i, temperature, completion)]."""
             jobs = []
             for ti, si, temp, comp in entries:
                 sol = self._assemble_solution(
                     goal_tasks[ti], prompts[ti], comp)
                 jobs.append({"ti": ti, "si": si, "temp": temp, "sol": sol,
+                             "completion": comp,
                              "nonce": random.getrandbits(32)})
             if not jobs:
                 return
@@ -3054,8 +3136,9 @@ class InfiniteCurriculum:
                 ok, res = j["res"]
                 attempts[j["ti"]].append({
                     "code": j["sol"], "success": ok,
+                    "completion": j["completion"],
                     "error": res.get("stderr", ""),
-                    "round": 0, "sample": j["si"],
+                    "round": round_idx, "sample": j["si"],
                     "temperature": j["temp"],
                 })
                 if ok:
@@ -3063,14 +3146,20 @@ class InfiniteCurriculum:
 
         _score([(i, s, self.retry_policy.temperature_for_attempt(0), c)
                 for i, comps in enumerate(completions)
-                for s, c in enumerate(comps)])
+                for s, c in enumerate(comps)], round_idx=0)
 
         # Retries — same per-round temperature bump, but ALL still-failing
         # tasks re-generate in one batch and re-verify in one pool pass.
+        stopped_early = False
         for attempt in range(1, self.retry_policy.max_retries + 1):
             open_idx = [i for i in range(len(tasks))
                         if not best_success[i]]
             if not open_idx:
+                break
+            stop_cb = getattr(self, "stop_callback", None)
+            if stop_cb is not None and stop_cb():
+                print("  [Curriculum] stop requested — skipping remaining solve retries")
+                stopped_early = True
                 break
             old_temp = self.temperature
             retry_temp = self.retry_policy.temperature_for_attempt(attempt)
@@ -3080,7 +3169,8 @@ class InfiniteCurriculum:
                 prefill=_CHAT_SOLVE_PREFILL)
             self.temperature = old_temp
             _score([(i, len(attempts[i]), retry_temp, comp)
-                    for i, comp in zip(open_idx, retry_flat)])
+                    for i, comp in zip(open_idx, retry_flat)],
+                   round_idx=attempt)
 
         post_ms = (time.time() - t0) * 1000.0
         results = []
@@ -3091,6 +3181,9 @@ class InfiniteCurriculum:
                 "attempts": attempts[i],
                 "rounds_used": len(attempts[i]),
                 "best_quality": 1.0 if best_success[i] else 0.0,
+                "stopped_early": stopped_early,
+                "solve_prompt": self._training_prompt(
+                    prompts[i], _CHAT_SOLVE_PREFILL),
             }, elapsed_ms))
         return results
 
@@ -3392,8 +3485,8 @@ Provide a simpler version that handles a subset of the problem. Just the descrip
 
     def _save_prompt_scores(self):
         try:
-            self._scores_path.write_text(
-                json.dumps(self._prompt_scores), encoding="utf-8")
+            _atomic_write_text(self._scores_path,
+                               json.dumps(self._prompt_scores))
         except OSError:
             pass
 
@@ -3549,8 +3642,15 @@ Provide a simpler version that handles a subset of the problem. Just the descrip
         return sum(1 for t in self._task_queue if t.domain == domain)
 
     def _save_task(self, task: ProposedTask):
-        """Save validated task to disk for replay."""
+        """Save validated task to disk for replay without overwriting an
+        existing task file. Generated ids already carry a random suffix;
+        this is the legacy/manual-id collision guard."""
         path = self.task_queue_dir / f"{task.id}.json"
+        if path.exists():
+            old_id = task.id
+            task.id = self._unique_task_id(task.id)
+            path = self.task_queue_dir / f"{task.id}.json"
+            print(f"  [Curriculum] task id collision: {old_id} -> {task.id}")
         data = {
             "id": task.id,
             "domain": task.domain,
@@ -3568,8 +3668,8 @@ Provide a simpler version that handles a subset of the problem. Just the descrip
             "timestamp": datetime.now().isoformat(),
         }
         try:
-            with open(path, "w") as f:
-                json.dump(data, f, indent=2, default=_json_default)
+            _atomic_write_text(
+                path, json.dumps(data, indent=2, default=_json_default))
         except (OSError, TypeError, ValueError) as e:
             # Task persistence is auxiliary — a save failure must NOT kill
             # the epoch (observed: a set-valued test arg aborted an entire
@@ -3578,7 +3678,8 @@ Provide a simpler version that handles a subset of the problem. Just the descrip
 
     _QUEUE_FILE_DENY = frozenset(
         ["prompt_scores.json", "seen_descriptions.json",
-         "seen_fingerprints.json"])
+         "seen_fingerprints.json", "validated_descriptions.json",
+         "external_cursor.json"])
 
     def load_queue(self, max_tasks: int = 1000):
         """Load previously saved tasks from disk into the queue — most
@@ -3587,9 +3688,22 @@ Provide a simpler version that handles a subset of the problem. Just the descrip
         files = [f for f in self.task_queue_dir.glob("*.json")
                  if f.name not in self._QUEUE_FILE_DENY]
         files.sort(key=lambda f: f.stat().st_mtime, reverse=True)
+        required = {"id", "domain", "difficulty", "description",
+                    "signature", "test_cases"}
+        seen_ids = {t.id for t in self._task_queue}
+        duplicate_ids = set()
         for f in files[:max_tasks]:
             try:
                 data = loads(f.read_text())
+                # Robust exclusion: queue entries are task-shaped dicts.
+                # Sidecars/corrupt files fail closed here instead of being
+                # interpreted as tasks.
+                if (not isinstance(data, dict)
+                        or not required.issubset(data)
+                        or not isinstance(data.get("id"), str)
+                        or not data["id"]
+                        or not isinstance(data.get("test_cases"), list)):
+                    continue
                 # Drop over-payloaded tasks stored before the validation
                 # cap (a 13.8MB task with a 654k-element expected list
                 # produced ~22k-token solve prompts → pad_bias OOM).
@@ -3614,6 +3728,10 @@ Provide a simpler version that handles a subset of the problem. Just the descrip
                     ref_code=data.get("ref_code", ""),
                     fp_key=data.get("fp_key", ""),
                 )
+                if task.id in seen_ids:
+                    duplicate_ids.add(task.id)
+                    continue
+                seen_ids.add(task.id)
                 self._task_queue.append(task)
             except Exception:
                 # Corrupt file (truncated write, decode error, missing
@@ -3621,37 +3739,50 @@ Provide a simpler version that handles a subset of the problem. Just the descrip
                 # msgspec.DecodeError is not a json.JSONDecodeError.
                 continue
 
+        if duplicate_ids:
+            print(f"  [Curriculum] skipped duplicate task ids on load: "
+                  f"{sorted(duplicate_ids)[:5]}"
+                  f"{'...' if len(duplicate_ids) > 5 else ''}")
         print(f"  [Curriculum] Loaded {len(self._task_queue)} tasks from disk")
         self._load_seen_descriptions()
 
     def _load_seen_descriptions(self):
         """Load seen task descriptions + functional fingerprints from disk
-        to prevent clone tasks."""
+        to prevent clone tasks. Disk state is merged so a load cannot erase
+        clones already rejected in this process; malformed sidecars fail
+        closed instead of killing curriculum construction."""
         if self._seen_desc_path.exists():
             try:
-                self._seen_descriptions = set(loads(self._seen_desc_path.read_text()))
-                print(f"  [Curriculum] Loaded {len(self._seen_descriptions)} seen descriptions")
-            except (json.JSONDecodeError, OSError):
-                self._seen_descriptions = set()
+                rows = loads(self._seen_desc_path.read_text())
+                if isinstance(rows, list):
+                    loaded = {d for d in rows if isinstance(d, str)}
+                    self._seen_descriptions.update(loaded)
+                    print(f"  [Curriculum] Loaded {len(loaded)} seen descriptions")
+            except Exception:
+                pass
         self._seen_desc_tokens = [
             self._desc_tokens(d) for d in self._seen_descriptions]
         if self._seen_fp_path.exists():
             try:
-                self._seen_fingerprints = set(
-                    loads(self._seen_fp_path.read_text()))
-            except (json.JSONDecodeError, OSError):
-                self._seen_fingerprints = set()
+                rows = loads(self._seen_fp_path.read_text())
+                if isinstance(rows, list):
+                    self._seen_fingerprints.update(
+                        fp for fp in rows if isinstance(fp, str))
+            except Exception:
+                pass
 
     def _save_seen_descriptions(self):
         """Persist seen descriptions + fingerprints to disk."""
         try:
-            with open(self._seen_desc_path, "w") as f:
-                json.dump(sorted(self._seen_descriptions), f)
+            _atomic_write_text(
+                self._seen_desc_path,
+                json.dumps(sorted(self._seen_descriptions)))
         except OSError:
             pass
         try:
-            with open(self._seen_fp_path, "w") as f:
-                json.dump(sorted(self._seen_fingerprints), f)
+            _atomic_write_text(
+                self._seen_fp_path,
+                json.dumps(sorted(self._seen_fingerprints)))
         except OSError:
             pass
 

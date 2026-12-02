@@ -17,7 +17,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import pytest
 import torch
 
-from forge.training.runners.sft_train import collate_batch, load_examples
+from forge.training.runners.sft_train import (
+    _apply_reward_weights,
+    collate_batch,
+    load_examples,
+)
 
 
 @pytest.fixture
@@ -181,3 +185,87 @@ class TestCollateRewardWeights:
         _, _, _, rw, _ = collate_batch(batch, pad_id=0, device="cpu")
         assert isinstance(rw, torch.Tensor)
         assert rw.tolist() == [1.0, 0.5]
+
+
+class TestApplyRewardWeights:
+    """The train-loop reward application is single-pass and batch-size safe."""
+
+    def test_singleton_reward_is_not_erased(self):
+        rw = torch.tensor([0.25])
+        out = _apply_reward_weights(rw)
+        torch.testing.assert_close(out, rw)
+
+    def test_multirow_reward_is_first_order_not_squared(self):
+        rw = torch.tensor([0.4, 0.8])
+        out = _apply_reward_weights(rw)
+        expected = rw / rw.mean()
+        torch.testing.assert_close(out, expected)
+        # The duplicated block used to square the normalized weights, making
+        # the relative ratio 0.25 instead of the first-order 0.5.
+        torch.testing.assert_close(out[0] / out[1], torch.tensor(0.5))
+
+    def test_combines_easy_sample_weights_once(self):
+        rw = torch.tensor([0.4, 0.8])
+        sw = torch.tensor([2.0, 3.0])
+        out = _apply_reward_weights(rw, sw)
+        torch.testing.assert_close(out, sw * (rw / rw.mean()))
+
+    def test_no_reward_preserves_existing_sample_weights(self):
+        sw = torch.tensor([0.7, 1.3])
+        assert _apply_reward_weights(None, sw) is sw
+
+
+def test_finetune_proposer_reward_reaches_per_tag_lora_jsonl(tmp_path, monkeypatch):
+    """End-to-end data-path regression: export rows -> finetune_proposer
+    `own` rows -> <tag>.lora.jsonl. Rewards must not be stripped, and the
+    written per-tag file is mean-normalized so batch-size-1 training keeps
+    relative weighting."""
+    import importlib.util
+    from types import SimpleNamespace
+
+    repo = Path(__file__).resolve().parents[2]
+    spec = importlib.util.spec_from_file_location(
+        "finetune_proposer", repo / "scripts" / "finetune_proposer.py")
+    fp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fp)
+
+    data = tmp_path / "export.jsonl"
+    export_rows = [
+        {"prompt": "p1", "response": "r1", "target": "reward_tag",
+         "reward": 0.2, "delta": 0.1},
+        {"prompt": "p2", "response": "r2", "target": "reward_tag",
+         "reward": 0.6, "delta": 0.3},
+        {"prompt": "p3", "response": "r3", "target": "reward_tag",
+         "delta": 0.2},
+    ]
+    data.write_text("".join(json.dumps(r) + "\n" for r in export_rows),
+                    encoding="utf-8")
+    base = tmp_path / "base_ckpt"
+    base.mkdir()
+    (base / "forge_convert.json").write_text(
+        json.dumps({"forge_config": "lfm3_1p7b"}), encoding="utf-8")
+    lora_root = tmp_path / "loras"
+    monkeypatch.chdir(tmp_path)  # keep merged-save scratch out of the repo
+
+    def _fake_sft_run(cmd):
+        save = Path(cmd[cmd.index("--save") + 1])
+        save.parent.mkdir(parents=True, exist_ok=True)
+        save.with_suffix(".lora.safetensors").write_text(
+            "adapter", encoding="utf-8")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(fp.subprocess, "run", _fake_sft_run)
+    monkeypatch.setattr(sys, "argv", [
+        "finetune_proposer.py", "--mode", "lora",
+        "--data", str(data), "--db", str(tmp_path / "missing.db"),
+        "--base", str(base), "--lora-root", str(lora_root),
+        "--lora-min-new", "2",
+    ])
+    assert fp.main() == 0
+
+    rows = [json.loads(x) for x in
+            (lora_root / "reward_tag.lora.jsonl").read_text(
+                encoding="utf-8").splitlines()]
+    assert len(rows) == 3
+    assert [r["reward"] for r in rows[:2]] == pytest.approx([0.5, 1.5])
+    assert "reward" not in rows[2]  # legacy rows keep the default weight

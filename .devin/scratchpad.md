@@ -4311,3 +4311,146 @@ noise positions) could invert the inversion — the selective-targeting
 variant remains testable but the economic logic now predicts failure unless
 targeting is exact. Interventions #1 (architectural bottleneck) and #3
 (holdout rotation) unaffected and remain top of menu.
+
+## v16rot FINAL (12k steps, rotate-every-1500 from start) — de-novo rotation FALSIFIED, lethal ratio measured
+- xsRH never ignited; copy NEVER crystallized (control failure — rotation is
+  not selective, it disrupts formation broadly: embedding instability breaks
+  copy's attention comparisons too, and/or memorization-scaffold dependence
+  of copy crystallization per F8 duality).
+- KEY MEASUREMENT: memorization of a fresh world re-forms in ~1000 steps at
+  359M scale (xsA sawtooth 2.1->0.7 within every 1500-step window). Machinery
+  needs 4000+ continuous steps. Formation timescales overlap the wrong way —
+  NO window length exists where machinery assembles but lookup can't complete.
+- class_gap 0.068->0.013 erosion; alignAC chaotic. Rotation-as-formation-
+  pressure is dead. BUT: the survivability variant is untested and cleaner.
+
+## v17survive RUNNING — stable 0-6000 then rotate every 1500 (4 events)
+Causal readouts: does FORMED copy survive relabeling (permutation-robust
+machinery)? does extraction dip-and-recover fast (linear cost) while
+memorization collapses quadratically? does xsRH move once lookup is
+disrupted post-formation? Verdict decides whether the rotation family
+survives as a post-formation intervention or dies entirely.
+
+## OPS LESSON: concurrent torch.compile contention
+Launching two compile-enabled training runs simultaneously serializes
+badly: inductor compile is CPU-heavy and contending processes stretch the
+~2-3min warmup to 25+ minutes. GPU sits near-idle meanwhile. RULE: when
+running concurrent experiments, stagger launches until the first run is
+past compile (curve file shows step > 0 evals), or pre-warm compile with
+a tiny smoke run first — the inductor cache (C:\tic) persists across
+processes for identical shapes. v17survive+v18narrow incident 2026-12-01.
+
+
+## BSP/Bonsai optimization checkpoint (2026-12-01)
+
+- ROOT CAUSE FIXED: old bsp1 mostly parsed the few-shot prompt example, not Bonsai output. `propose_tasks` concatenated prompt+completion whenever `engine is None`; Bonsai is API chat-backed but has engine=None. Exported bsp1 "tasks" included exact `_PROPOSE_EXAMPLE_BANK` items. Fix: `completion_is_reply` + `_proposal_full_code` in InfiniteCurriculum; BonsaiCurriculum sets it true. Targeted tests pass. Smoke after fix: algorithms 4/4 valid, 3/4 solved/exported (118.7s), proving the collapse was integration, not Bonsai.
+- Instrumentation added: per-epoch `proposed_attempted`, `proposal_yield`, `reject_counts` (parse/duplicate/too_simple/validation/functional_clone/saturated). `--task-queue-dir` enables isolated benchmark state.
+- Bonsai model facts: qwen35 hybrid attention+SSM, custom PTQ1_0 ternary 1.76 bits/weight, 5.93GB. No FP4 artifact exists. Standard gguf Python cannot parse quant type 143; ForgeEngine cannot load it (converter is llama-arch-only and no qwen35 hybrid support). ForgeEngine features are therefore not directly applicable; use llama.cpp analogues.
+- llama.cpp optimization measurements on RTX 5070 (fixed 696-token prompt, MTP on): baseline f16 KV c16k serial decode 149.3 tok/s, parallel decode/request 56.2 tok/s, parallel aggregate ~225 tok/s. q4_0 K/V + unified KV c32k serial 143.6, parallel 56.7 (aggregate neutral) and initial VRAM ~9.57GB vs 11.7GB. q4 KV is a memory/context feature, not speed (matches Prism docs). c32k removes the prior 4096-token slot ceiling that caused finish=length empty replies.
+- batch/ubatch 4096/1024 did not improve decode (serial ~137, parallel ~56.5); not worth it vs default 2048/512.
+- Official Bonsai KV docs: q4 KV cuts KV memory ~3.5x (64KiB->18KiB/token) but decode slightly slower; mean-centering bias improves q4 K quality at zero decode cost. Calibration corpus written to `.devin/bonsai_kv_calib.txt`; bias generation launched to `D:\models\bonsai25\Ternary-Bonsai-2.5-27B-PTQ1_0-mtp-kv-bias.gguf` with 96x512-token chunks.
+- `cache_reuse` is unsupported on this hybrid qwen35 context and is disabled by llama-server. MTP chain is off by default upstream because measured slower/limited; not yet tested.
+
+Managed-server lifecycle: scripts/selfplay_bonsai.py now auto-starts the optimized llama-server when absent and stops only that owned server on exit. Normal exit verified with server_lifecycle_smoke (zero epochs): server exited and VRAM returned to ~547MiB. Windows Job Object assignment is used best-effort so hard-killing the parent should also kill the server tree.
+
+
+## Full RSI infrastructure build — active plan (2026-12-01)
+
+User goal: improve the loop until it supports full RSI runs; interruptible so compute can be reclaimed; model mixing optional. First determine whether Bonsai reasoning settings fix solver failures; if not, add a subsidizing solver model.
+
+Known baseline bsp2_eval (clean harness): 64 proposals, 50 valid (78.1%), 18 solved/exported (36% valid, 28.1% proposals), 43 easy + 7 medium tasks. 82 solve calls: 42 hit 6144 cap, 40 empty final. Domain solve: algorithms 6/7, math 1/6, strings 0/5, logic 1/7, data_structures 2/6, bitmanip 2/7, geometry 2/5, simulation 4/7. Bonsai is strong proposer, weak solver mainly due overthinking/cap; strings failures look genuine. Old bsp1 invalid due fixed parsing bug.
+
+Existing useful machinery discovered:
+- InfiniteCurriculum already persists validated tasks as azr_*.json and `load_queue(max_tasks)` reconstructs ProposedTask objects (lines ~3605-3647). Therefore solve-only operation can reload the task bank.
+- solve_tasks_batch returns `(task, result, elapsed)` and result includes `attempts` with assembled `code`, `success`, `error`, `round`, `sample`, `temperature` (lines ~2992-3117). Raw model completion is not stored, but assembled code + error is enough for verifier/training; link to calls log by ordering/phase if needed.
+- scripts/selfplay_bonsai.py now owns/stops llama-server by default, supports `--start-epoch` end `--epochs`, and uses isolated `--task-queue-dir`.
+- BonsaiPlayer accepts `effort` through chat_template_kwargs. BonsaiCurriculum currently hardcodes proposals medium/4608 and solver default full thinking/max_tokens player default 6144.
+
+Implementation architecture decided:
+1. Add phase-separated task-bank operation to scripts/selfplay_bonsai.py: `--mode epoch|propose|solve` (or equivalent). Propose generates validated tasks without solving. Solve loads persisted queue and solves pending tasks. This amortizes model load/unload and enables mixing.
+2. Track task solution state in a durable per-run `attempts.jsonl` and/or task-status JSON. Must be crash/interrupt-safe (append JSONL, fsync/flush at boundaries). Do not overwrite existing task files.
+3. Log every solve attempt, positive and negative, with task metadata, code, error, sample/temperature, solver id/settings, verify/fuzz status. This is required RSI data; current .sft.jsonl positives alone are insufficient.
+4. Add interrupt controls: stop file (e.g. results/selfplay_bonsai/<run>.STOP), check at batch/task/epoch boundaries; also `--max-minutes` and `--max-tasks`. Managed server cleanup already handles exit; hard-kill should use Job Object. Interruption should leave resumable state, not merely kill.
+5. Parameterize solver reasoning: CLI `--solver-effort` and `--solver-max-tokens`, plus proposer equivalents. First controlled experiment should compare Bonsai full/xhigh vs medium (possibly high) on the SAME persisted task bank, one sample each, because 40/82 solver calls empty at 6144 cap.
+6. Solver abstraction: OpenAI-compatible client can serve any llama.cpp model. If Bonsai medium does not fix solve yield, add a coding-specialist GGUF backend/server spec. Do phase swapping, not simultaneous serving; current Bonsai uses ~11.6GB VRAM.
+7. Eventually connect positives+negatives to existing GRPO/student loop; add frozen benchmark. These are later milestones.
+
+Important interpretation: mixing teachers can bootstrap data but pure distillation caps student near teacher ensemble. True RSI requires student-in-loop pass@k/search, verified positives+negatives, training amplification, difficulty adaptation, frozen benchmark.
+
+## RSI build progress checkpoint 2 (2026-12-01)
+
+Implemented so far:
+- scripts/selfplay_bonsai.py now supports `--mode epoch|propose|solve|export-pool`, `--solver-effort`, `--solver-max-tokens`, `--solve-batch`, `--max-tasks`, `--domains`, `--max-minutes`, run-scoped `<run>.STOP`, append-only fsynced `<run>.attempts.jsonl` with positives+negatives, completed-task resume keyed by solver config, and batch/epoch summaries. It records every assembled solution attempt (not raw completion) and now sets player.log_content=True for future runs.
+- InfiniteCurriculum: stop_callback checked before proposal batches and before solve retries; `_training_prompt()` stores the exact rendered prompt context; solve results now include `solve_prompt`; task loading already worked.
+- External pool integration works: `export-pool` converted all 50 bsp2 tasks with 0 skips to `results/selfplay_bonsai/bonsai_task_pool.json`; `external_propose_tasks` consumed first 5 correctly. Loader now honors row-level domain/difficulty.
+- infinite_loop GRPO fixes implemented: trajectories now carry `solve_prompt`; `_grpo_train` uses it instead of bare task description; duplicate shared rollout groups are deduped; mean_loss/mean_kl telemetry keys fixed.
+- BonsaiPlayer now has a live-log lock and optional content capture.
+
+Measured Bonsai solver settings:
+- math medium/3072: 2/6 solved in 60.3s, 0 empty, 0 length finish, mean 73.5 tok/s. Baseline full/6144 math epoch was 1/6 in 466.3s, empty/length 52.6%. Medium clearly fixes overthinking cost and slightly improves yield.
+- strings medium/3072 initially 0/5 but root cause was harness bug, not model: `_build_verify_script` generated assert messages like `'solve('aabbcc') failed'` => SyntaxError. Fixed with repr(msg). Need rerun `bsp_strings_medium_fix` result.
+- Therefore original bsp2_eval strings 0/5 is invalid as a model result. Math baseline remains partly real but was cap-dominated.
+
+Sister-agent notes integrated:
+- Bonsai artifacts should feed student loop as TASK BANK, not GRPO episodes; student must re-solve on-policy. Teacher solutions can be SFT/ref_fill only.
+- External pool path is the correct near-term integration. `--task-source external --external-task-pool results/selfplay_bonsai/bonsai_task_pool.json --training-mode grpo`.
+- Critical remaining RSI gaps: canonical proposer base mismatch, basin attribution, reward weights dropped, validity-DPO unused, no production patch layer, loop resume mid-training, replay persistence, frozen benchmark.
+
+## RSI build progress checkpoint 3 (2026-12-01)
+
+Controlled fixed-harness Bonsai solver benchmark `bsp50_medium_fix` complete:
+- solver key `effort=medium|max_tokens=3072`
+- 37/50 solved/exported = 74.0% on the original bank
+- wall time sum of batch records ~= 472s (~7.9 min); much faster than original full/6144 behavior
+- mean rounds 1.28; exported 37 SFT rows
+- by domain: data_structures 6/6, strings 5/5, algorithms 6/7, simulation 6/7, logic 5/7, math 4/6, bit_manipulation 3/7, geometry 2/5
+- original strings 0/5 was invalid due assert-message quoting bug; after fix Bonsai solves strings perfectly on this bank.
+- conclusion: medium reasoning mostly fixes the overthinking/cap failure; no subsidizing solver is justified yet for easy/medium banked tasks. Geometry/bit-manipulation remain weaker; many failures are FUZZ_MISMATCH (visible tests pass, hidden/reference fuzz fails), a genuine generalization signal.
+
+Delegated fixes in flight:
+- basin attribution + canonical proposer base
+- reward preservation/weighting
+- taskbank persistence/attempt metadata
+
+RSI audit confirmed severe proposer-evolution issues:
+- basin export_sft attribution structurally starves verified-win rows
+- runtime/training proposer bases can differ -> hone silently placebo
+- reward values stripped and trainer double-normalizes/erases them
+- validity-DPO exported but unused
+- promotion subprocess lacks full persistent_executor containment
+- no production patch exporter
+
+## RSI reward fix completed (subagent)
+- finetune_proposer now preserves export_sft rewards through own/per-tag LoRA rows and mean-normalizes explicit rewards per written training file.
+- sft_train now applies reward weights exactly once; batch-size-1 rewards are no longer erased. Legacy >1-batch normalization retained.
+- tests/unit/test_sft_data_loader.py: 18 passed.
+- caveat: non-RSI --hf-model merge path still ignores sample weights; outside scope.
+
+## Full-reasoning control partial result
+`bsp50_full_control` first 24/50 tasks under default/full reasoning + 6144 tokens:
+- batch solve rates 4/8, 3/8, 6/8 = 13/24 (54.2%) versus medium-effort 22/24 (91.7%) on those same first batches.
+- empty/length-finish rates ~45-69%; throughput ~50-55 tok/s versus medium ~72-84 tok/s.
+- stopped early because conclusion was already clear and GPU should be reclaimed. This confirms medium effort is the correct Bonsai solver setting for the current bank.
+Correction to prior control note: the stopped full-reasoning control completed four 8-task batches before interruption, not three. Full/6144 solved 16/32 = 50.0%; medium/3072 solved 22/32 = 68.8% on the same first 32 tasks. Empty/length-finish rates remained ~37.5-69.2% for full reasoning versus mostly 0% for medium after batch 0. Control exited cooperatively and GPU memory returned to idle (~608 MiB).
+## 2026-12-01 Spark external-pool RSI run 1
+- Booted 6-epoch GRPO RSI validation: Spark spark_x26_1p7b.sft6_src, external Bonsai 50-task pool, 8 tasks/epoch, solve quota 4, 10 GRPO steps/epoch, eval-scale 0.5.
+- Epoch 1 completed end-to-end: 8 external tasks, 4 student solves + 1 reference fill, 10 verified trajectories, 8 GRPO groups, real CPUAdamW/LoRA update, checkpoint saved+verified, fast-eval base-vs-candidate completed, candidate correctly demoted on tie.
+- Fixed GRPO ACR denominator: collapsed groups are now divided by total groups, not train steps (was impossible 200%; epoch1 reported plausible 25% rising to 60% as degenerate groups accumulated).
+- Fixed external task-source contamination: frontier backlog requeue now applies only to model-proposed tasks, not external pools.
+- Added --checkpoint-dir CLI plumbing so RSI lineages can avoid legacy unrelated SP checkpoints.
+- Run status dir .devin/rsi_run1_status; stop sentinel .devin/rsi_run1_status/STOP_REQUESTED; durable promotions 
+esearch/checkpoints/rsi_spark_run1; staged candidates C:\forge_spool.
+
+## 2026-12-01 disk relocation: all large writes moved off C
+- User directive: no large writes on C:. Moved C:\forge_spool contents (LFM3 checkpoints + 7.7GB demoted archive) to D:\forge_spool.
+- Deleted orphaned SP4 candidate from interrupted epoch 4 (1 degenerate GRPO step, loss 1.0, acr 100%; archive-keep 0 would have deleted post-eval anyway).
+- Relaunched RSI loop run 9a3249 with --staging-dir D:\forge_spool, remaining 3 epochs (cursor at 32/50 pool rows).
+- Known cost: full 4.3GB candidate saves on SMR USB D: ~110s vs ~15-20s on C NVMe; epoch time increases accordingly. Optimization candidate: evaluate merged in-memory weights and save only on promotion (eliminates per-demote 4.3GB write entirely).
+
+## 2026-12-01 RSI loop fixes: frozen coding eval gate + swap optimization
+- Root cause of all-demote epochs: fast_eval measures chat/QA (tool_use/knowledge/identity), not the algorithmic-coding skill GRPO trains — every epoch tied 0.72 regardless of real coding improvement.
+- Added _coding_evaluate + --coding-eval-pool: promote gate is now pass-rate delta on a FROZEN held-out verified task pool (K samples/task/side, paired seeds, zero-retries). Margin default 0.1 (1 task in 10).
+- Pool split: onsai_task_pool_train.json (40 train) / onsai_task_pool_eval.json (10 frozen, domain-balanced stride split). NEVER train on eval rows.
+- Fixed directory-checkpoint weight swap: _load_state_dict_on_device now resolves HF-style dirs to inner model.safetensors — was raising mid-swap, forcing full 45-50s engine reload after every demote.
+- Verified GRPO data path is clean: ref-fill reference code does NOT leak into GRPO groups (groups use student rollouts only); ref-fills only affect SFT export.
+- New run 967fdd: 5 epochs x 8 tasks = full 40-task train pool coverage, frozen-eval gate active.

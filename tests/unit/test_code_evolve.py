@@ -1660,3 +1660,204 @@ def test_spark_detects_via_tokenizer_config(tmp_path):
     p2 = LLMProposer.__new__(LLMProposer)
     p2.cfg = type("C", (), {"model_id": "Qwen/Qwen2.5-Coder-3B-Instruct"})()
     assert p2._spark is False
+
+
+def test_basin_family_separates_dedupe_and_prompt_parent(target_file, tmp_path):
+    """Basin fan-out dedupes by the unevaluated mutator-source hash but
+    attributes gated children to the evaluated parent that conditioned the
+    basin prompt. Island families keep the old single-hash behavior."""
+    cfg = _ce(target_file, tmp_path)
+    cfg.proposer = "basin"
+    ce = CodeEvolve(cfg, propose_fn=None)
+    rich = (
+        "import torch\n"
+        "def fast_sum(xs):\n"
+        "    t = torch.tensor(xs, dtype=torch.float64)\n"
+        "    y = t.masked_fill(t < 0.5, 0.0)\n"
+        "    s, i = torch.sort(y, dim=-1)\n"
+        "    if 0.5 > 0.1:\n"
+        "        return float(s.sum())\n"
+        "    return float(y.sum())\n"
+    )
+    parent_h = "evaluated-parent-hash"
+    ce._open_basin_family({
+        "code": rich, "island": 0, "prompt": "p",
+        "parent_h": parent_h, "adapter": None,
+    })
+    seen = []
+
+    def spy_gate(code, island, prompt, ph):
+        seen.append(ph)
+        return (code, island, ph, _norm_hash(code), prompt)
+
+    ce._gate = spy_gate
+    cand = ce._propose_basin()
+    assert isinstance(cand, tuple)
+    assert seen[:1] == [parent_h]
+    assert cand[2] == parent_h
+    assert {k[0] for k in ce._seen_ops} == {_norm_hash(rich)}
+
+    ce._family = None
+    ce._open_island_family()
+    assert ce._family_dedupe_h == ce._family_ph
+
+
+def test_export_sft_recovers_legacy_basin_prompt_parent(tmp_path):
+    """Direct SQLite regression: P is evaluated at score 1.0, basin source
+    B is only a stage='gen' row, and child C (score 2.0) still carries the
+    legacy parent_hash=B. Since C's real prompt contains P, export must
+    compare C against P and emit exactly one row with delta 1.0."""
+    import json
+    import sqlite3
+
+    from forge.evolution.code_evolve import _CODE_DDL, export_sft
+
+    db = tmp_path / "basin_attr.db"
+    conn = sqlite3.connect(str(db))
+    for stmt in _CODE_DDL:
+        conn.execute(stmt)
+    conn.execute("ALTER TABLE code_programs ADD COLUMN prompt TEXT")
+    conn.execute("ALTER TABLE code_programs ADD COLUMN adapter TEXT")
+    P = ("def fast_sum(xs):\n"
+         "    total = 0.0\n"
+         "    for x in xs:\n"
+         "        total += x\n"
+         "    return total\n")
+    B = ("def fast_sum(xs):\n"
+         "    return sum(x for x in xs)\n")
+    C = ("def fast_sum(xs):\n"
+         "    return sum(xs)\n")
+    hp, hb, hc = _norm_hash(P), _norm_hash(B), _norm_hash(C)
+    prompt = (
+        "# Rewrite this Python program to be much better.\n"
+        f"# Candidate: {hp[:8]}\n"
+        "# Direction: ms_per_call MINIMIZE\n"
+        "# Hard budgets (must satisfy): {}\n"
+        "# Rules: keep public names (fast_sum); stdlib+numpy+torch only;\n"
+        "# output ONLY one python code block; identical semantics.\n"
+        "#\n"
+        "# Current best (ms_per_call=1.0, metrics={}):\n"
+        "```python\n" + P.strip() + "\n```\n"
+        "Reply with ONLY one ```python code block containing the complete "
+        "improved implementation."
+    )
+
+    def row(code, h, ph, score, ok, stage, prompt_text=None):
+        conn.execute(
+            "INSERT INTO code_programs(run_id, target, island, gen,"
+            " code_hash, code, parent_hash, metrics_json, score, ok,"
+            " stage, ts, prompt, adapter)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("run", "fast_sum", 0, 0, h, code, ph, "{}", score, ok,
+             stage, 0.0, prompt_text, None))
+
+    row(P, hp, None, 1.0, 1, "done")
+    row(B, hb, hp, -1e9, 0, "gen")       # queued basin source: never evaluated
+    row(C, hc, hb, 2.0, 1, "done", prompt)  # legacy broken attribution
+    conn.commit()
+    conn.close()
+
+    out = tmp_path / "sft.jsonl"
+    n = export_sft(str(db), str(out))
+    rows = [json.loads(x) for x in out.read_text(encoding="utf-8").splitlines()]
+    assert n == 1 and len(rows) == 1
+    assert rows[0]["completion"] == C
+    assert "return sum(xs)" in rows[0]["response"]
+    assert rows[0]["delta"] == pytest.approx(1.0)
+    assert rows[0]["prompt"] == prompt
+
+
+@pytest.mark.parametrize("qwen_cached", [False, True])
+def test_shared_proposer_base_resolver_runtime_and_training(monkeypatch, tmp_path, qwen_cached):
+    """With or without a cached raw HF Qwen, the implicit canonical base is
+    the same LFM3 Forge checkpoint for the runtime proposer and the LoRA
+    trainer. Qwen's better raw generation quality cannot be used silently
+    when its HF branch cannot hot-swap the trained adapters."""
+    from types import SimpleNamespace
+
+    import forge.evolution.proposer_base as pb
+    from scripts.finetune_proposer import _default_proposer_base
+
+    repo = tmp_path / "repo"
+    ckpt = repo / "research" / "checkpoints" / "lfm3_1p7b_cc_fq"
+    ckpt.mkdir(parents=True)
+    (ckpt / "forge_convert.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(pb, "REPO_ROOT", repo)
+    monkeypatch.setattr(pb, "qwen_coder_cached", lambda: qwen_cached)
+
+    prop = LLMProposer.__new__(LLMProposer)
+    prop.cfg = SimpleNamespace(model_id=None)
+    assert prop._model_id == str(ckpt)
+    assert _default_proposer_base() == str(ckpt)
+    assert pb.resolve_proposer_base() == str(ckpt)
+    explicit = "Qwen/Qwen2.5-Coder-3B-Instruct"
+    assert pb.resolve_proposer_base(explicit) == explicit
+
+
+def test_proposer_base_resolver_fails_loudly_without_canonical(monkeypatch, tmp_path):
+    """If only raw HF Qwen is available, the shared resolver must not pick
+    it silently: runtime generation and adapter deployment would diverge."""
+    import forge.evolution.proposer_base as pb
+
+    monkeypatch.setattr(pb, "REPO_ROOT", tmp_path / "empty-repo")
+    monkeypatch.setattr(pb, "qwen_coder_cached", lambda: True)
+    with pytest.raises(FileNotFoundError, match="not LoRA-hot-swappable"):
+        pb.resolve_proposer_base()
+
+
+def test_lora_base_rejects_raw_hf_checkpoint(tmp_path):
+    """An explicit raw HF dir has no forge_convert arch/key contract. LoRA
+    training must fail there rather than guess LFM3 keys and emit an
+    unattainable/placebo adapter."""
+    import json
+
+    from scripts.finetune_proposer import _resolve_forge_base
+
+    raw = tmp_path / "raw_hf_qwen"
+    raw.mkdir()
+    with pytest.raises(ValueError, match="forge_convert"):
+        _resolve_forge_base(str(raw))
+
+    ported = tmp_path / "ported_lfm3"
+    ported.mkdir()
+    (ported / "forge_convert.json").write_text(
+        json.dumps({"forge_config": "lfm3_1p7b"}), encoding="utf-8")
+    p, cfg, targets = _resolve_forge_base(str(ported))
+    assert p == ported and cfg == "lfm3_1p7b" and "in_proj" in targets
+
+
+def test_rsi_finetune_always_passes_resolved_base(monkeypatch, tmp_path):
+    """The hone subprocess must receive --base even when rsi_evolve was
+    launched without --model; otherwise runtime and training resolve
+    different implicit proposers."""
+    from types import SimpleNamespace
+
+    import forge.evolution.proposer_base as pb
+    import scripts.rsi_evolve as rsi
+
+    monkeypatch.setattr(
+        pb, "resolve_proposer_base",
+        lambda explicit=None: f"resolved:{explicit or 'default'}")
+    calls = []
+
+    def fake_run(cmd, cwd=None):
+        calls.append(list(cmd))
+        root = tmp_path / "loras"
+        root.mkdir(exist_ok=True)
+        (root / "manifest.json").write_text("{}")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(rsi.subprocess, "run", fake_run)
+    args = SimpleNamespace(
+        model=None, db="forge_evolve.db", lora_root=str(tmp_path / "loras"),
+        lora_steps=1, lora_r=2, lora_alpha=2, min_new=1,
+        train_batch=1, seq_len=128, proposer_quantize=None)
+    assert rsi._finetune(args, "sft.jsonl", 3) is True
+    cmd = calls[-1]
+    assert "--base" in cmd
+    assert cmd[cmd.index("--base") + 1] == "resolved:default"
+
+    args.model = "explicit-model"
+    assert rsi._finetune(args, "sft.jsonl", 3) is True
+    cmd = calls[-1]
+    assert cmd[cmd.index("--base") + 1] == "resolved:explicit-model"
