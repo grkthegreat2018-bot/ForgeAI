@@ -277,13 +277,14 @@ Canonical implementation notes live in `docs/OPENSET_LLM_PORT.md`.
   serve-style memory/context speculation guard (VRAM on CUDA, RAM on CPU),
   conservative unknown-KV treatment, `FORGE_SPEC_FORCE=1` override.
 - `forge/quant/kvq.py` + `forge/model/kv_cache.py`: KVQ4/5/6 true bit-packed
-  Lloyd-Max KV storage for `PreAllocatedKVCache` / loader path. Current
-  attention dequantizes before SDPA; do not claim direct low-bit attention
-  speed until a fused kernel exists.
+  Lloyd-Max KV storage for `PreAllocatedKVCache` / loader path. Default
+  attention dequantizes before SDPA; `FORGE_KVQ_DIRECT_ATTN=1` enables an
+  opt-in torch-native bounded-chunk online-softmax decode path. Do not claim
+  low-bit attention speed until a fused kernel exists.
 - `forge/engine/prefix_cache.py`: cost-aware chunked-prefix eviction,
   completed chunk-boundary reverse indexing, and opt-in sealed atomic disk
   resume (`use_disk_prefix_cache=True`, `FORGE_RESUME_DIR` override).
-- CPU AVX/PTQ1 kernels, direct low-bit attention, and exact OpenSet X2
+- CPU AVX/PTQ1 kernels, fused low-bit attention, and exact OpenSet X2
   multistream semantics are explicitly deferred — see the port notes before
   duplicating analysis.
 

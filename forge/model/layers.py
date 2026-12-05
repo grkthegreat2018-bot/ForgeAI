@@ -405,13 +405,34 @@ class GroupedQueryAttention(nn.Module):
                         v = torch.cat([pv, v], dim=2)
                 else:
                     preallocated_cache.append(layer_idx, k, v)
+                    total_len = past_len + T
+                    direct_kvq = (
+                        getattr(preallocated_cache, "_kvq_bits", 0)
+                        and T == 1
+                        and os.environ.get("FORGE_KVQ_DIRECT_ATTN", "0") == "1"
+                        and attention_bias is None
+                        and self.sliding_window is None
+                        and self.sinks is None
+                        and cu_seqlens is None
+                    )
+                    if direct_kvq:
+                        # Online-softmax decode directly over packed rows:
+                        # bounded activation memory, no full K/V materialization.
+                        out = preallocated_cache.kvq_attention_decode(
+                            layer_idx, q, total_len)
+                        return self._finish_attn(x, out, gate_logits), None
                     k, v = preallocated_cache.kv_slice(
-                        layer_idx, past_len + T)
+                        layer_idx, total_len)
         elif past_key_value is not None and not _use_fused:
             k = torch.cat([past_key_value[0], k], dim=-2)
             v = torch.cat([past_key_value[1], v], dim=-2)
 
-        new_kv = (k, v) if use_cache else None
+        # A preallocated cache is the authoritative KV store.  Returning its
+        # tensors again as functional presents would silently duplicate the
+        # whole cache (and, for quantized caches, force a dense dequantized
+        # copy) in every layer despite the caller never consuming them.
+        new_kv = ((k, v) if use_cache and preallocated_cache is None
+                  else None)
 
         # GQA head-fold for single-token decode: fold each KV group's
         # n_rep query heads into the query dim so SDPA runs directly on

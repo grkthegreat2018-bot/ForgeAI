@@ -195,6 +195,77 @@ def dequantize_rows(packed: torch.Tensor, gains: torch.Tensor, bits: int,
     return xf[..., :head_dim].to(dtype)
 
 
+def kvq_attention_decode(q: torch.Tensor, k_packed: torch.Tensor,
+                         k_gains: torch.Tensor, v_packed: torch.Tensor,
+                         v_gains: torch.Tensor, bits: int, padded_dim: int,
+                         head_dim: int, rotated: bool,
+                         chunk_size: int = 256) -> torch.Tensor:
+    """Single-query attention directly over packed KVQ rows.
+
+    This is the torch-native fallback for openset's direct low-bit attention
+    kernel.  It never materializes the full dequantized K/V cache: rows are
+    unpacked one chunk at a time and combined with an online softmax.  The
+    persistent cache therefore stays packed and peak decode activations are
+    bounded by ``chunk_size`` rather than context length.
+
+    The math uses fp32 accumulation and is not bit-identical to SDPA.  It is
+    a memory-oriented portability path, not a substitute for a future fused
+    Triton/CUDA kernel.  ``q`` is ``[B, H, 1, D]``; packed K/V are
+    ``[B, H_kv, S, row_bytes]`` and gains are ``[B, H_kv, S, 1]``.
+    """
+    if q.dim() != 4 or q.shape[2] != 1:
+        raise ValueError("kvq_attention_decode expects q [B,H,1,D]")
+    if bits not in _VALID_BITS:
+        raise ValueError(f"unsupported KVQ bit width {bits}; expected 4/5/6")
+    B, H, _, D = q.shape
+    Bk, Hkv, S, _ = k_packed.shape
+    if Bk != B or v_packed.shape[:3] != (B, Hkv, S):
+        raise ValueError("packed K/V batch/head/sequence shapes do not match q")
+    if D != head_dim or H % Hkv:
+        raise ValueError("q head_dim/head count incompatible with KVQ cache")
+    if S <= 0:
+        raise ValueError("KVQ attention requires at least one cached token")
+
+    # Hadamard rotation is orthonormal and self-inverse.  Rotate the tiny
+    # query once, attend in rotated space, then inverse-rotate only the
+    # output vector — no per-key rotation work is needed in the hot loop.
+    qf = q.float()
+    if rotated and (head_dim & (head_dim - 1)) == 0:
+        qf = fwht_lastdim(qf)
+    n_rep = H // Hkv
+    qg = qf.reshape(B, Hkv, n_rep, head_dim)
+
+    scale = 1.0 / math.sqrt(head_dim)
+    m = torch.full((B, Hkv, n_rep), float("-inf"),
+                   device=q.device, dtype=torch.float32)
+    l = torch.zeros_like(m)
+    acc = torch.zeros(B, Hkv, n_rep, head_dim,
+                      device=q.device, dtype=torch.float32)
+    chunk = max(8, int(chunk_size))
+    for start in range(0, S, chunk):
+        end = min(S, start + chunk)
+        kd = dequantize_rows(
+            k_packed[:, :, start:end], k_gains[:, :, start:end], bits,
+            padded_dim, head_dim, torch.float32, rotated=False)
+        vd = dequantize_rows(
+            v_packed[:, :, start:end], v_gains[:, :, start:end], bits,
+            padded_dim, head_dim, torch.float32, rotated=False)
+        scores = torch.einsum("bhrd,bhkd->bhrk", qg, kd) * scale
+        cm = scores.max(dim=-1).values
+        m_new = torch.maximum(m, cm)
+        alpha = torch.exp(m - m_new)
+        p = torch.exp(scores - m_new.unsqueeze(-1))
+        acc = acc * alpha.unsqueeze(-1) + torch.einsum(
+            "bhrk,bhkd->bhrd", p, vd)
+        l = l * alpha + p.sum(dim=-1)
+        m = m_new
+
+    out = acc / l.clamp(min=1e-12).unsqueeze(-1)
+    if rotated and (head_dim & (head_dim - 1)) == 0:
+        out = fwht_lastdim(out)
+    return out.reshape(B, H, 1, head_dim).to(q.dtype)
+
+
 def bits_per_value_bytes(bits: int) -> float:
     if bits not in _VALID_BITS:
         raise ValueError(f"unsupported KVQ bit width {bits}; expected 4/5/6")

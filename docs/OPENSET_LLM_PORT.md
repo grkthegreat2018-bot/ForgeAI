@@ -112,9 +112,20 @@ Portable PyTorch implementation of OpenSet patch `0009-kvq-types` concepts:
 - reconstruction on attention reads.
 
 This is not the OpenSet AVX binary row format; it is a semantic PyTorch port.
-The persistent cache representation is packed, but the current attention path
-still dequantizes before SDPA. CUDA-graph/static-KV decode remains restricted
-to `quantize="none"` because `append_t`/`kv_view` are raw-pointer paths.
+The persistent cache representation is packed. The default attention path
+still dequantizes before SDPA, but eager single-token decode can opt into a
+torch-native direct reader with `FORGE_KVQ_DIRECT_ATTN=1`. That path unpacks
+KV rows in bounded chunks and combines them with online softmax instead of
+materializing full dequantized K/V. It is currently restricted to unmasked,
+non-sliding-window, no-sink attention and is a memory-oriented portability
+path, not a proven speedup. CUDA-graph/static-KV decode remains restricted to
+`quantize="none"` because `append_t`/`kv_view` are raw-pointer paths.
+
+The preallocated-cache path also no longer returns duplicate functional
+`past_kv` presents for attention layers. Previously `use_cache=True` caused
+every layer to expose a second dense copy of the same K/V even though the
+preallocated cache was authoritative, silently negating much of the packed
+memory benefit.
 
 ### 5. OpenSet checkpoint-pool eviction
 
@@ -178,9 +189,9 @@ has a real serialization cost.
 - X2 multistream serving: Forge already has `BatchedDecoding` and continuous
   batching. OpenSet's exact serial-prefill/multi-stream byte-equivalence
   policy needs a separate scheduler audit before changing that path.
-- Direct low-bit attention over KVQ rows: current implementation dequantizes
-  before attention. A fused direct-attention kernel is the correct next step;
-  do not claim end-to-end KV4/5/6 speed until that exists.
+- Fused low-bit attention kernel: the torch-native online-softmax reader is
+  memory-oriented and opt-in. A Triton/CUDA implementation that unpacks KVQ
+  in registers is still required before claiming end-to-end KV4/5/6 speed.
 - Runtime LoRA adapter hot-loading: orthogonal existing Forge adapter work.
 
 ## Licensing

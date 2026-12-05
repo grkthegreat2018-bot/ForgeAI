@@ -290,6 +290,25 @@ class PreAllocatedKVCache:
         self.k_scales[i][:, :, pos:pos + T] = kg
         self.v_scales[i][:, :, pos:pos + T] = vg
 
+    def kvq_attention_decode(self, layer_idx: int, q: torch.Tensor,
+                             n: int, chunk_size: int = 256):
+        """Single-token attention over this layer's packed KVQ rows.
+
+        Unlike ``kv_slice`` this does not materialize the full dequantized
+        K/V prefix.  It is intended for eager decode-only use; CUDA graphs
+        still require dense tensor views and therefore use the normal path.
+        """
+        if not self._kvq_bits:
+            raise ValueError("kvq_attention_decode requires quantize=kv4/kv5/kv6")
+        from forge.quant.kvq import kvq_attention_decode
+        return kvq_attention_decode(
+            q, self.k_caches[layer_idx][:, :, :n],
+            self.k_scales[layer_idx][:, :, :n],
+            self.v_caches[layer_idx][:, :, :n],
+            self.v_scales[layer_idx][:, :, :n],
+            self._kvq_bits, self._kvq_padded_dim, self.head_dim,
+            self._kvq_rotate, chunk_size=chunk_size)
+
     def kv_slice(self, layer_idx: int, n: int):
         """First n entries dequantized — the read path for attention.
 

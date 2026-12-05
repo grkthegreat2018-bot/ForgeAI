@@ -4459,3 +4459,5 @@ esearch/checkpoints/rsi_spark_run1; staged candidates C:\forge_spool.
 ## 2026-12-04 — openset-llm port
 
 Implemented portable pieces, no tests run per user request. Canonical notes: docs/OPENSET_LLM_PORT.md. Shipped: spec_adapt adaptive depth (MTP default, SelfSpeculativeSparse/SpecBound opt-in); X1 restricted MTP draft vocab + rare-token fallback; OpenSet memory/context resource policy; kvq.py KVQ4/5/6 bit-packed codec + PreAllocatedKVCache integration; cost-aware prefix eviction; completed chunk-boundary reverse index; opt-in sealed disk prefix resume. Deferred honestly: AVX/PTQ1 CPU kernels, direct low-bit attention kernel, exact X2 serial-prefill multistream semantics. Validation so far: py_compile + small synthetic/controller probes only.
+
+KVQ direct follow-up: added torch-native bounded-chunk online-softmax attention over packed rows (FORGE_KVQ_DIRECT_ATTN=1, eager unmasked decode only). Fixed preallocated attention layers returning duplicate dense functional presents. CPU/CUDA probe matches SDPA over dequantized rows to ~1e-6; not a fused-speed claim.
