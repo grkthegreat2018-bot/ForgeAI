@@ -199,7 +199,8 @@ def kvq_attention_decode(q: torch.Tensor, k_packed: torch.Tensor,
                          k_gains: torch.Tensor, v_packed: torch.Tensor,
                          v_gains: torch.Tensor, bits: int, padded_dim: int,
                          head_dim: int, rotated: bool,
-                         chunk_size: int = 256) -> torch.Tensor:
+                         chunk_size: int = 256,
+                         v_center: torch.Tensor | None = None) -> torch.Tensor:
     """Single-query attention directly over packed KVQ rows.
 
     This is the torch-native fallback for openset's direct low-bit attention
@@ -263,6 +264,11 @@ def kvq_attention_decode(q: torch.Tensor, k_packed: torch.Tensor,
     out = acc / l.clamp(min=1e-12).unsqueeze(-1)
     if rotated and (head_dim & (head_dim - 1)) == 0:
         out = fwht_lastdim(out)
+    if v_center is not None:
+        # K rows need no explicit center term here: a constant key offset
+        # adds the same score to every position and cancels in softmax.
+        # Values do not cancel, so restore their original-space center.
+        out = out + v_center.float()
     return out.reshape(B, H, 1, head_dim).to(q.dtype)
 
 

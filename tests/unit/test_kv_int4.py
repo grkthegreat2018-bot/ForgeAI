@@ -76,3 +76,43 @@ def test_pos_t_rejected_when_quantized():
     except ValueError:
         return
     raise AssertionError("pos_t must reject quantized caches")
+
+
+def test_kvq_centering_reduces_biased_row_error(monkeypatch):
+    torch.manual_seed(3)
+    hd = 32
+    bias = torch.linspace(-2.0, 2.0, hd, device=DEV).view(1, 1, 1, hd)
+    k = bias + 0.25 * torch.randn(1, 2, 24, hd, device=DEV)
+    v = -0.5 * bias + 0.25 * torch.randn(1, 2, 24, hd, device=DEV)
+    errors = []
+    for enabled in ("0", "1"):
+        monkeypatch.setenv("FORGE_KVQ_CENTER", enabled)
+        c = PreAllocatedKVCache(
+            1, 1, 2, 32, hd, torch.float32, torch.device(DEV),
+            quantize="kv4")
+        c.append(0, k, v)
+        c.advance(24)
+        kr, vr = c.kv_slice(0, 24)
+        err = (((kr - k).pow(2).mean() / k.pow(2).mean()).sqrt()
+               + ((vr - v).pow(2).mean() / v.pow(2).mean()).sqrt()).item()
+        errors.append(err)
+    assert errors[1] < errors[0] * 0.25
+
+
+def test_kvq_centered_direct_matches_dequantized_attention(monkeypatch):
+    monkeypatch.setenv("FORGE_KVQ_CENTER", "1")
+    torch.manual_seed(4)
+    hd = 32
+    c = PreAllocatedKVCache(
+        1, 1, 2, 32, hd, torch.float32, torch.device(DEV), quantize="kv4")
+    bias = torch.linspace(-1.0, 1.0, hd, device=DEV).view(1, 1, 1, hd)
+    k = bias + 0.3 * torch.randn(1, 2, 12, hd, device=DEV)
+    v = -bias + 0.3 * torch.randn(1, 2, 12, hd, device=DEV)
+    c.append(0, k, v)
+    c.advance(12)
+    q = torch.randn(1, 4, 1, hd, device=DEV)
+    direct = c.kvq_attention_decode(0, q, 12)
+    kd, vd = c.kv_slice(0, 12)
+    ref = torch.nn.functional.scaled_dot_product_attention(
+        q, kd.repeat_interleave(2, dim=1), vd.repeat_interleave(2, dim=1))
+    assert (direct - ref).abs().max().item() < 2e-5

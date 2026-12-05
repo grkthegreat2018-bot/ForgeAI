@@ -111,6 +111,13 @@ Portable PyTorch implementation of OpenSet patch `0009-kvq-types` concepts:
 - Gaussian Lloyd-Max signed magnitude codebooks at 4/5/6 bits;
 - RMS-normalized index selection plus least-squares row gain;
 - true little-endian bit packing (8 scalar values in exactly `bits` bytes);
+- SealKV-inspired prefill centering: one fixed per-channel K/V mean is
+  estimated from the first contiguous prefill block and subtracted before
+  quantization. Constant key-center score shifts cancel in softmax; value
+  centers are restored on dense reads and in the direct reader. This is
+  enabled by default because persistent channel offsets otherwise dominate
+  rotated row RMS; set `FORGE_KVQ_CENTER=0` for the original uncorrected
+  rows;
 - reconstruction on attention reads.
 
 This is not the OpenSet AVX binary row format; it is a semantic PyTorch port.

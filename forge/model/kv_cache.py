@@ -1,5 +1,6 @@
 """Pre-allocated KV cache and output unpacking for ConfigurableResearchLLM."""
 import logging
+import os
 
 import torch
 import torch.nn as nn
@@ -52,6 +53,16 @@ class PreAllocatedKVCache:
         self._kvq_store_dim = 0
         self._kvq_padded_dim = 0
         self._kvq_rotate = bool(head_dim and (head_dim & (head_dim - 1)) == 0)
+        # SealKV-inspired centering: keys/values often carry a persistent
+        # per-channel offset that rotation cannot remove.  Estimate one
+        # fixed center from the prefill and subtract it before Lloyd-Max
+        # quantization.  The key-center score offset is constant across
+        # positions and cancels in softmax; the value center is added back
+        # on read.  Disable with FORGE_KVQ_CENTER=0 for the original rows.
+        self._kvq_center = bool(
+            self._kvq_bits
+            and os.environ.get("FORGE_KVQ_CENTER", "1").lower()
+            not in ("0", "false", "no", "off"))
         # int4: packed nibbles in uint8 (Q6/Q77 — per-channel K, per-token
         # V, verified ~lossless at 4-bit on full-attn layers). K channel
         # scales are a RUNNING absmax [B,nkv,1,D]; when a new token grows
@@ -109,6 +120,8 @@ class PreAllocatedKVCache:
         self.v_caches = []
         self.k_scales = []
         self.v_scales = []
+        self._kvq_k_centers = []
+        self._kvq_v_centers = []
         for i in range(n_layers):
             nkvh = n_kv_heads_per_layer[i]
             if nkvh == 0:
@@ -117,6 +130,8 @@ class PreAllocatedKVCache:
                 self.v_caches.append(None)
                 self.k_scales.append(None)
                 self.v_scales.append(None)
+                self._kvq_k_centers.append(None)
+                self._kvq_v_centers.append(None)
                 continue
             cap = self.ring_caps[i] or max_seq_len
             if quantize == "int4":
@@ -129,6 +144,16 @@ class PreAllocatedKVCache:
             v = torch.zeros(batch, nkvh, cap, store_dim, dtype=cache_dtype, device=device)
             self.k_caches.append(k)
             self.v_caches.append(v)
+            if self._kvq_bits:
+                self._kvq_k_centers.append(torch.zeros(
+                    batch, nkvh, 1, head_dim, dtype=torch.float32,
+                    device=device))
+                self._kvq_v_centers.append(torch.zeros(
+                    batch, nkvh, 1, head_dim, dtype=torch.float32,
+                    device=device))
+            else:
+                self._kvq_k_centers.append(None)
+                self._kvq_v_centers.append(None)
             if quantize == "int4":
                 # V per-token scales [B,nkv,T,1]; K channel absmax [B,nkv,1,D].
                 self.k_scales.append(None)
@@ -281,9 +306,24 @@ class PreAllocatedKVCache:
                     v_new: torch.Tensor, pos: int, T: int):
         """Store K/V as openset-style Lloyd-Max bit-packed rows."""
         from forge.quant.kvq import quantize_rows
-        kq, kg, _, _, _ = quantize_rows(k_new, self._kvq_bits,
+        k_in, v_in = k_new, v_new
+        if self._kvq_center:
+            if pos == 0:
+                # The first prefill is the only point where a contiguous
+                # block of rows is visible at once.  Freeze its per-channel
+                # mean as the center for the rest of the stream; updating it
+                # later would invalidate rows already packed under the old
+                # center.  This is a small semantic port of SealKV's sealed
+                # block offset removal, without re-encoding older blocks.
+                self._kvq_k_centers[i].copy_(
+                    k_new.float().mean(dim=2, keepdim=True))
+                self._kvq_v_centers[i].copy_(
+                    v_new.float().mean(dim=2, keepdim=True))
+            k_in = k_new.float() - self._kvq_k_centers[i]
+            v_in = v_new.float() - self._kvq_v_centers[i]
+        kq, kg, _, _, _ = quantize_rows(k_in, self._kvq_bits,
                                         rotate=self._kvq_rotate)
-        vq, vg, _, _, _ = quantize_rows(v_new, self._kvq_bits,
+        vq, vg, _, _, _ = quantize_rows(v_in, self._kvq_bits,
                                         rotate=self._kvq_rotate)
         self.k_caches[i][:, :, pos:pos + T] = kq
         self.v_caches[i][:, :, pos:pos + T] = vq
@@ -307,7 +347,9 @@ class PreAllocatedKVCache:
             self.v_caches[layer_idx][:, :, :n],
             self.v_scales[layer_idx][:, :, :n],
             self._kvq_bits, self._kvq_padded_dim, self.head_dim,
-            self._kvq_rotate, chunk_size=chunk_size)
+            self._kvq_rotate, chunk_size=chunk_size,
+            v_center=(self._kvq_v_centers[layer_idx]
+                      if self._kvq_center else None))
 
     def kv_slice(self, layer_idx: int, n: int):
         """First n entries dequantized — the read path for attention.
@@ -337,6 +379,9 @@ class PreAllocatedKVCache:
                 v, self.v_scales[layer_idx][:, :, :n], self._kvq_bits,
                 self._kvq_padded_dim, self.head_dim, self._dtype,
                 rotated=self._kvq_rotate)
+            if self._kvq_center:
+                k = (k.float() + self._kvq_k_centers[layer_idx]).to(self._dtype)
+                v = (v.float() + self._kvq_v_centers[layer_idx]).to(self._dtype)
         return k, v
 
     def advance(self, n: int = 1):
@@ -351,6 +396,11 @@ class PreAllocatedKVCache:
         for rv in getattr(self, 'ring_valid', []):
             if rv is not None:
                 rv.zero_()
+        if self._kvq_center:
+            for centers in (self._kvq_k_centers, self._kvq_v_centers):
+                for center in centers:
+                    if center is not None:
+                        center.zero_()
 
     # ── Graph-safe tensor-position mode ──────────────────────────────────
     # For CUDA-graph decode capture: python-int `position` and `[:pos]`
@@ -437,6 +487,9 @@ class PreAllocatedKVCache:
             elif self._kvq_bits:
                 total += self.k_scales[i].element_size() * self.k_scales[i].numel()
                 total += self.v_scales[i].element_size() * self.v_scales[i].numel()
+                if self._kvq_center:
+                    total += self._kvq_k_centers[i].element_size() * self._kvq_k_centers[i].numel()
+                    total += self._kvq_v_centers[i].element_size() * self._kvq_v_centers[i].numel()
         return total / 1e6
 
 

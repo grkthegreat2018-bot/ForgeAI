@@ -277,7 +277,9 @@ Canonical implementation notes live in `docs/OPENSET_LLM_PORT.md`.
   serve-style memory/context speculation guard (VRAM on CUDA, RAM on CPU),
   conservative unknown-KV treatment, `FORGE_SPEC_FORCE=1` override.
 - `forge/quant/kvq.py` + `forge/model/kv_cache.py`: KVQ4/5/6 true bit-packed
-  Lloyd-Max KV storage for `PreAllocatedKVCache` / loader path. Default
+  Lloyd-Max KV storage for `PreAllocatedKVCache` / loader path. Rows are
+  prefill-centered by default (SealKV-style persistent per-channel offset
+  removal; `FORGE_KVQ_CENTER=0` restores the old uncorrected rows). Default
   attention dequantizes before SDPA; `FORGE_KVQ_DIRECT_ATTN=1` enables an
   opt-in torch-native bounded-chunk online-softmax decode path.
   `FORGE_KVQ_CACHE=kv4|kv5|kv6` enables request-scoped eager preallocated
