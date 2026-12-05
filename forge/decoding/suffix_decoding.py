@@ -34,13 +34,15 @@ logger = logging.getLogger(__name__)
 class SuffixTreeNode:
     """Node in a suffix tree for suffix decoding."""
 
-    __slots__ = ("children", "depth", "is_end", "token")
+    __slots__ = ("children", "count", "depth", "is_end", "last_seen", "token")
 
     def __init__(self, token: int = -1, depth: int = 0):
         self.children: dict[int, SuffixTreeNode] = {}
+        self.count = 0
         self.token = token
         self.depth = depth
         self.is_end = False
+        self.last_seen = 0
 
 
 class SuffixTree:
@@ -50,7 +52,11 @@ class SuffixTree:
     a continuation, traverses the tree from the root following the current
     token sequence and returns the longest matching continuation.
 
-    Memory: O(n²) worst case, but pruned to last max_tokens tokens.
+    Memory: O(n * max_depth) worst case, pruned to the last max_tokens
+    tokens.  The trie is maintained incrementally: each active start position
+    keeps a frontier node and is extended once per newly arrived token.  Node
+    counts are therefore exact occurrence frequencies, not repeated-insert
+    artifacts.
     """
 
     def __init__(self, max_tokens: int = 4096, max_depth: int = 32):
@@ -58,37 +64,57 @@ class SuffixTree:
         self.max_tokens = max_tokens
         self.max_depth = max_depth
         self._tokens: list[int] = []
+        self._frontiers: dict[int, SuffixTreeNode] = {}
         self._total_inserted = 0
 
     def insert(self, tokens: list[int]):
-        """Insert all suffixes of the token sequence into the tree."""
-        self._tokens.extend(tokens)
+        """Append tokens to the corpus and extend bounded suffixes once."""
+        for tok in tokens:
+            self._append_token(int(tok))
+
+    def _append_token(self, tok: int):
+        pos = len(self._tokens)
+        self._tokens.append(tok)
+        self._total_inserted = pos + 1
         if len(self._tokens) > self.max_tokens:
-            # Rebuild from recent tokens only
-            recent = self._tokens[-self.max_tokens:]
-            self._tokens = recent
-            self.root = SuffixTreeNode()
-            self._rebuild(recent)
+            self._rebuild(self._tokens[-self.max_tokens:])
+            return
 
-        # Insert all suffixes of the new tokens
-        start_idx = max(0, len(self._tokens) - len(tokens) - self.max_depth)
-        for i in range(start_idx, len(self._tokens)):
-            self._insert_suffix(self._tokens[i:], self.max_depth)
+        new_frontiers: dict[int, SuffixTreeNode] = {}
+        # Extend every active occurrence.  Two starts may share a node object;
+        # iterating starts still increments count once per occurrence, which
+        # is exactly the frequency vote we want at lookup time.
+        for start, node in self._frontiers.items():
+            length = pos - start + 1
+            if length > self.max_depth:
+                continue
+            child = node.children.get(tok)
+            if child is None:
+                child = SuffixTreeNode(token=tok, depth=length)
+                node.children[tok] = child
+            child.count += 1
+            child.last_seen = pos
+            new_frontiers[start] = child
 
-    def _insert_suffix(self, suffix: list[int], max_depth: int):
-        node = self.root
-        for i, tok in enumerate(suffix):
-            if i >= max_depth:
-                break
-            if tok not in node.children:
-                node.children[tok] = SuffixTreeNode(token=tok, depth=i + 1)
-            node = node.children[tok]
-        node.is_end = True
+        # Start the length-one occurrence at this position.
+        child = self.root.children.get(tok)
+        if child is None:
+            child = SuffixTreeNode(token=tok, depth=1)
+            self.root.children[tok] = child
+        child.count += 1
+        child.last_seen = pos
+        child.is_end = True
+        new_frontiers[pos] = child
+        self._frontiers = new_frontiers
 
     def _rebuild(self, tokens: list[int]):
-        """Rebuild the tree from a token list."""
-        for i in range(len(tokens)):
-            self._insert_suffix(tokens[i:], self.max_depth)
+        """Rebuild the bounded trie after sliding the corpus window."""
+        self.root = SuffixTreeNode()
+        self._frontiers = {}
+        self._tokens = []
+        self._total_inserted = 0
+        for tok in tokens:
+            self._append_token(tok)
 
     def lookup(self, tokens: list[int], max_draft_len: int = 8) -> list[int] | None:
         """Find the longest matching continuation.
@@ -103,28 +129,41 @@ class SuffixTree:
         if not tokens:
             return None
 
-        # Try matching from the last token backwards
-        node = self.root
-        matched = 0
-        for tok in tokens[-self.max_depth:]:
-            if tok in node.children:
-                node = node.children[tok]
-                matched += 1
-            else:
+        # Try true suffixes from longest to shortest.  The previous loop
+        # started at the oldest token in the fixed-depth window, so a single
+        # mismatch there discarded every shorter suffix even when the last
+        # few tokens had an exact continuation — the common recovery case
+        # for repetitive code/templates.
+        node = None
+        max_len = min(self.max_depth, len(tokens))
+        for match_len in range(max_len, 0, -1):
+            cur = self.root
+            for tok in tokens[-match_len:]:
+                cur = cur.children.get(tok)
+                if cur is None:
+                    break
+            if cur is not None and cur.children:
+                # A leaf is usually the current generation's own tail: it
+                # proves the suffix exists but provides no continuation.
+                # Fall back to a shorter suffix instead of returning none.
+                node = cur
                 break
 
-        if matched == 0:
+        if node is None:
             return None
 
-        # Extract continuation from the deepest matched node
+        # Extract continuation from the deepest matched node.  Child counts
+        # are exact occurrence frequencies for the prefix in the tree, so
+        # choosing the most frequent child token-by-token is the CPU analogue
+        # of vLLM MRV2's frequency vote.  Recency breaks ties.
         continuation = []
         current = node
         while len(continuation) < max_draft_len:
             if not current.children:
                 break
-            # Pick the most recently inserted child (highest recency)
-            # For simplicity, pick any child (first one)
-            best_child = next(iter(current.children.values()))
+            best_child = max(
+                current.children.values(),
+                key=lambda child: (child.count, child.last_seen))
             continuation.append(best_child.token)
             current = best_child
 
