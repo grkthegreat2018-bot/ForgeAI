@@ -10,7 +10,7 @@ edit rules), `.devin/config.json` (machine-readable env/test facts).
 |---|---|---|
 | Change inference behavior | `forge/engine/forge_engine.py` (+ its `engine_*` mixin) | `tests/unit/` + `scripts/bench_load_time.py` |
 | Add/change a KV-cache strategy | `forge/engine/kv/` (32 impls) — reuse `build_kv_cache` registry | unknown names must raise (EC-019) |
-| Change preallocated/KV bit packing | `forge/model/kv_cache.py` + `forge/quant/kvq.py` | packed storage must dequantize on the real attention read path |
+| Change preallocated/KV bit packing | `forge/model/kv_cache.py` + `forge/quant/kvq.py` (+ CUDA `forge/quant/kvq_triton.py`) | packed storage must dequantize on the real attention read path |
 | Add a decoding strategy | `forge/decoding/` + `build_decoding` registry | spec rollback via `_spec_snapshot/_repair` |
 | Tune speculative depth | `forge/decoding/spec_adapt.py` + `MTPSelfSpecDecoding` | output must remain verification-decided |
 | Gate speculation by memory/context | `forge/engine/resource_policy.py` + `use_resource_policy` activation flag | unknown/bookkeeping KV is conservatively treated as full precision |

@@ -116,3 +116,24 @@ def test_kvq_centered_direct_matches_dequantized_attention(monkeypatch):
     ref = torch.nn.functional.scaled_dot_product_attention(
         q, kd.repeat_interleave(2, dim=1), vd.repeat_interleave(2, dim=1))
     assert (direct - ref).abs().max().item() < 2e-5
+
+
+def test_kvq_triton_direct_matches_torch_reader(monkeypatch):
+    if not torch.cuda.is_available():
+        return
+    torch.manual_seed(5)
+    hd = 40  # non-power-of-two: rotation disabled, padding still exercised
+    c = PreAllocatedKVCache(
+        1, 2, 2, 128, hd, torch.float32, torch.device("cuda"),
+        quantize="kv5")
+    k = torch.randn(2, 2, 95, hd, device="cuda")
+    v = torch.randn(2, 2, 95, hd, device="cuda")
+    c.append(0, k, v)
+    c.advance(95)
+    q = torch.randn(2, 4, 1, hd, device="cuda")
+    monkeypatch.setenv("FORGE_KVQ_TRITON", "0")
+    ref = c.kvq_attention_decode(0, q, 95)
+    monkeypatch.setenv("FORGE_KVQ_TRITON", "1")
+    got = c.kvq_attention_decode(0, q, 95)
+    assert torch.isfinite(got).all()
+    assert (got - ref).abs().max().item() < 5e-6

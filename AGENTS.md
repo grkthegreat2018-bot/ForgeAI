@@ -281,7 +281,7 @@ Canonical implementation notes live in `docs/OPENSET_LLM_PORT.md`.
   prefill-centered by default (SealKV-style persistent per-channel offset
   removal; `FORGE_KVQ_CENTER=0` restores the old uncorrected rows). Default
   attention dequantizes before SDPA; `FORGE_KVQ_DIRECT_ATTN=1` enables an
-  opt-in torch-native bounded-chunk online-softmax decode path.
+  opt-in direct online-softmax decode path, with an experimental Triton packed-row reader on CUDA (FORGE_KVQ_TRITON=0 selects the torch fallback).
   `FORGE_KVQ_CACHE=kv4|kv5|kv6` enables request-scoped eager preallocated
   KVQ decode in uncompiled batch-1 `StandardDecoding` (static graphs and
   prefix-cache KV export bypassed). Do not claim low-bit attention speed

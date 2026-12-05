@@ -127,7 +127,7 @@ torch-native direct reader with `FORGE_KVQ_DIRECT_ATTN=1`. That path unpacks
 KV rows in bounded chunks and combines them with online softmax instead of
 materializing full dequantized K/V. It is currently restricted to unmasked,
 non-sliding-window, no-sink attention and is a memory-oriented portability
-path, not a proven speedup. CUDA-graph/static-KV decode remains restricted to
+path. On CUDA it now dispatches to an experimental Triton packed-row reader (orge/quant/kvq_triton.py); set FORGE_KVQ_TRITON=0 for the portable torch fallback. A synthetic batch-1 head_dim=64 RTX 5070 probe measured about 0.47 ms vs 8.48 ms at 1k tokens and 0.52 ms vs 33.36 ms at 4k tokens for Triton vs the torch online reader (dense dequant + SDPA was about 2.3 ms); this is a microbenchmark, not an end-to-end serving claim. CUDA-graph/static-KV decode remains restricted to
 `quantize="none"` because `append_t`/`kv_view` are raw-pointer paths.
 
 The preallocated-cache path also no longer returns duplicate functional

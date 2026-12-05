@@ -14,6 +14,7 @@ bytes regardless of head_dim.
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 
@@ -226,6 +227,14 @@ def kvq_attention_decode(q: torch.Tensor, k_packed: torch.Tensor,
         raise ValueError("q head_dim/head count incompatible with KVQ cache")
     if S <= 0:
         raise ValueError("KVQ attention requires at least one cached token")
+
+    if (q.is_cuda
+            and os.environ.get("FORGE_KVQ_TRITON", "1").lower()
+            not in ("0", "false", "no", "off")):
+        from forge.quant.kvq_triton import kvq_attention_decode_triton
+        return kvq_attention_decode_triton(
+            q, k_packed, k_gains, v_packed, v_gains, bits, padded_dim,
+            head_dim, rotated, v_center=v_center)
 
     # Hadamard rotation is orthonormal and self-inverse.  Rotate the tiny
     # query once, attend in rotated space, then inverse-rotate only the
