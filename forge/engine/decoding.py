@@ -348,9 +348,14 @@ class StandardDecoding(DecodingStrategy):
         #   eager-KV  ~39 tok/s | static-graph ~76 | compiled ~107.
         # A compiled decode-step capture would beat both, but the fused
         # mask+cumsum+SDPA kernel fails Triton codegen on this box.
+        kvq_mode = os.environ.get("FORGE_KVQ_CACHE", "").lower()
+        kvq_requested = kvq_mode in ("kv4", "kv5", "kv6")
+        kvq_applicable = (kvq_requested and input_ids.shape[0] == 1
+                          and kv_compact is None
+                          and not _model_is_compiled(model))
         bcg = getattr(model, '_bcg', None)
         state = getattr(model, '_decode_state', None)
-        if (bcg is not None and state is not None
+        if (bcg is not None and state is not None and not kvq_applicable
                 and (state.get('compiled_step')
                      or not _model_is_compiled(model))
                 and any(k in bcg._decode_graphs
@@ -373,9 +378,33 @@ class StandardDecoding(DecodingStrategy):
                 ids = input_ids.clone()  # _generate_static may have mutated
 
         needs_kv_clone = _model_is_compiled(model)
+        prealloc_cache = None
+        if kvq_applicable:
+            try:
+                from forge.model.kv_cache import create_kv_cache
+                prealloc_cache = create_kv_cache(
+                    model,
+                    max_total=input_ids.shape[1] + max_new_tokens + 1,
+                    batch=1,
+                    device=input_ids.device,
+                    quantize=kvq_mode)
+            except Exception:
+                import logging
+                logging.getLogger(__name__).warning(
+                    "FORGE_KVQ_CACHE=%s could not allocate a preallocated "
+                    "cache — falling back to functional KV", kvq_mode,
+                    exc_info=True)
+                prealloc_cache = None
         with torch.inference_mode():
-            out = model(ids, use_cache=True, logits_last_only=True)
-            logits, past_kv = unpack_output_with_kv(out)
+            if prealloc_cache is not None:
+                prealloc_cache.reset()
+                out = model(ids, preallocated_cache=prealloc_cache,
+                            use_cache=True, logits_last_only=True)
+                logits, _ = unpack_output_with_kv(out)
+                past_kv = None
+            else:
+                out = model(ids, use_cache=True, logits_last_only=True)
+                logits, past_kv = unpack_output_with_kv(out)
             if needs_kv_clone:
                 logits = logits.clone()
                 past_kv = _clone_state_tree(past_kv)
@@ -443,9 +472,16 @@ class StandardDecoding(DecodingStrategy):
             # launch — any break below discards the step and restores.
             _snap = _spec_snapshot_recurrent(model) if _defer_snap else None
             with torch.inference_mode():
-                out = model(next_token, past_key_values=past_kv,
-                            use_cache=True)
+                if prealloc_cache is not None:
+                    out = model(next_token,
+                                preallocated_cache=prealloc_cache,
+                                use_cache=True)
+                else:
+                    out = model(next_token, past_key_values=past_kv,
+                                use_cache=True)
                 _nl, _nk = unpack_output_with_kv(out)
+                if prealloc_cache is not None:
+                    _nk = None
                 if needs_kv_clone:
                     _nl = _nl.clone()
                     _nk = _clone_state_tree(_nk)

@@ -102,7 +102,9 @@ guard, not proof that every named KV mode has activation-level effect.
 Files:
 - `forge/quant/kvq.py`
 - integration: `PreAllocatedKVCache` in `forge/model/kv_cache.py`
-- current public entry point: `ModelLoader.generate(..., kv_quantize="kv4"|"kv5"|"kv6")`
+- loader entry point: `ModelLoader.generate(..., kv_quantize="kv4"|"kv5"|"kv6")`
+- eager engine entry point: `FORGE_KVQ_CACHE=kv4|kv5|kv6` for uncompiled
+  batch-1 `StandardDecoding` without a KV-compaction strategy
 
 Portable PyTorch implementation of OpenSet patch `0009-kvq-types` concepts:
 - optional Hadamard row rotation when `head_dim` is a power of two;
@@ -126,6 +128,13 @@ The preallocated-cache path also no longer returns duplicate functional
 every layer to expose a second dense copy of the same K/V even though the
 preallocated cache was authoritative, silently negating much of the packed
 memory benefit.
+
+`FORGE_KVQ_CACHE` builds a request-scoped eager preallocated cache inside
+`StandardDecoding`, so KVQ is no longer confined to the loader convenience
+path. This mode deliberately bypasses static-KV CUDA graphs and prefix-cache
+KV export, allocates its cache per request, and is intended as a memory /
+semantic serving mode rather than a throughput optimization. It falls back
+to the normal functional path when cache construction fails.
 
 ### 5. OpenSet checkpoint-pool eviction
 

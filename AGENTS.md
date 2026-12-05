@@ -279,8 +279,11 @@ Canonical implementation notes live in `docs/OPENSET_LLM_PORT.md`.
 - `forge/quant/kvq.py` + `forge/model/kv_cache.py`: KVQ4/5/6 true bit-packed
   Lloyd-Max KV storage for `PreAllocatedKVCache` / loader path. Default
   attention dequantizes before SDPA; `FORGE_KVQ_DIRECT_ATTN=1` enables an
-  opt-in torch-native bounded-chunk online-softmax decode path. Do not claim
-  low-bit attention speed until a fused kernel exists.
+  opt-in torch-native bounded-chunk online-softmax decode path.
+  `FORGE_KVQ_CACHE=kv4|kv5|kv6` enables request-scoped eager preallocated
+  KVQ decode in uncompiled batch-1 `StandardDecoding` (static graphs and
+  prefix-cache KV export bypassed). Do not claim low-bit attention speed
+  until a fused kernel exists.
 - `forge/engine/prefix_cache.py`: cost-aware chunked-prefix eviction,
   completed chunk-boundary reverse indexing, and opt-in sealed atomic disk
   resume (`use_disk_prefix_cache=True`, `FORGE_RESUME_DIR` override).
