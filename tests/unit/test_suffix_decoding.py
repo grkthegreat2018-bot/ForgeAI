@@ -32,3 +32,12 @@ def test_suffix_tree_sliding_window_rebuilds_bounded_index():
     assert tree._tokens == [4, 5, 6, 7, 8, 9, 10, 11]
     assert len(tree._frontiers) == 4
     assert tree.lookup([8, 9, 10, 11], max_draft_len=2) is None
+
+def test_ngram_strategy_composes_suffix_tree_when_enabled():
+    import torch
+    from forge.engine.decoding import NGramSpeculativeDecoding
+
+    tree = SuffixTree(max_tokens=128, max_depth=8)
+    tree.insert([1, 2, 3, 4, 1, 2, 4, 7])
+    strategy = NGramSpeculativeDecoding(draft_length=4, use_suffix=True)
+    assert strategy._ngram_lookup(torch.tensor([[1, 2, 3, 4, 1, 2]]), 4, tree) == [7]

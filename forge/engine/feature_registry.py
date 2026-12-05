@@ -120,8 +120,12 @@ def _h_compact_attn(eng, _flags):
 
 def _h_suffix_spec(eng, _flags):
     from forge.decoding.suffix_decoding import SuffixDecoder
+    from forge.engine.decoding import NGramSpeculativeDecoding
     eng._suffix_spec = SuffixDecoder(max_draft_len=8)
-    return "Suffix decoding: active (training-free, code/RAG)"
+    if isinstance(getattr(eng, "decoding", None), NGramSpeculativeDecoding):
+        eng.decoding.use_suffix = True
+        return "Suffix proposer: composed with n-gram speculative decoding"
+    return "Suffix decoding: sidecar active (training-free, code/RAG)"
 
 
 def _h_fused_qk_cache(eng, _flags):

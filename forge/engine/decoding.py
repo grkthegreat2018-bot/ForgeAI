@@ -715,9 +715,11 @@ class NGramSpeculativeDecoding(DecodingStrategy):
     Based on vLLM's prompt_lookup_speculative_decoding.
     """
 
-    def __init__(self, ngram_size: int = 3, draft_length: int = 4):
+    def __init__(self, ngram_size: int = 3, draft_length: int = 4,
+                 use_suffix: bool = False):
         self.ngram_size = ngram_size
         self.draft_length = draft_length
+        self.use_suffix = use_suffix
 
     def generate(self, model, input_ids, max_new_tokens=100,
                  temperature=0.0, top_p=1.0,
@@ -732,6 +734,12 @@ class NGramSpeculativeDecoding(DecodingStrategy):
             eos_set.update(eos)
         elif eos is not None:
             eos_set.add(eos)
+
+        suffix_tree = None
+        if self.use_suffix:
+            from forge.decoding.suffix_decoding import SuffixTree
+            suffix_tree = SuffixTree(max_depth=max(32, self.draft_length + 4))
+            suffix_tree.insert(ids[0].tolist())
 
         with torch.inference_mode():
             # Prefill
@@ -752,7 +760,8 @@ class NGramSpeculativeDecoding(DecodingStrategy):
                 break
 
             # N-gram lookup: find draft tokens by matching last ngram_size tokens
-            draft_tokens = self._ngram_lookup(ids, int(main_token.item()))
+            draft_tokens = self._ngram_lookup(ids, int(main_token.item()),
+                                              suffix_tree)
 
             if len(draft_tokens) > 0:
                 # Verify draft tokens in one forward pass
@@ -816,6 +825,8 @@ class NGramSpeculativeDecoding(DecodingStrategy):
                     # verify window; prediction after the last draft.
                     logits = verify_logits[:, -1:, :]
 
+                if suffix_tree is not None:
+                    suffix_tree.insert(new_tokens)
                 stop = False
                 for tok in new_tokens:
                     ids = torch.cat([ids, torch.tensor([[tok]], device=device)], dim=-1)
@@ -829,18 +840,25 @@ class NGramSpeculativeDecoding(DecodingStrategy):
                 # No draft — standard step
                 ids = torch.cat([ids, main_token], dim=-1)
                 generated += 1
+                if suffix_tree is not None:
+                    suffix_tree.insert([int(main_token.item())])
                 with torch.inference_mode():
                     out = model(main_token, past_key_values=past_kv, use_cache=True)
                     logits, past_kv = unpack_output_with_kv(out)
 
         return ids
 
-    def _ngram_lookup(self, ids: torch.Tensor, last_token) -> list[int]:
-        """Find draft tokens by n-gram matching against the sequence."""
+    def _ngram_lookup(self, ids: torch.Tensor, last_token,
+                      suffix_tree=None) -> list[int]:
+        """Find draft tokens by suffix/n-gram matching against the sequence."""
         # last_token may arrive as a 0-dim tensor — coerce to a real int
         # (a tensor in the list only compared equal by accident).
         seq = ids[0].tolist() + [int(last_token)]
-        return _ngram_lookup(seq, self.ngram_size, self.draft_length)
+        ngram = _ngram_lookup(seq, self.ngram_size, self.draft_length)
+        if suffix_tree is None:
+            return ngram
+        suffix = suffix_tree.lookup(seq, max_draft_len=self.draft_length) or []
+        return suffix if len(suffix) > len(ngram) else ngram
 
 
 class ExternalDraftSpeculativeDecoding(DecodingStrategy):
