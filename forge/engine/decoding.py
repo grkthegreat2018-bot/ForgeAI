@@ -13,6 +13,8 @@ All implement the DecodingStrategy interface:
   generate(model, input_ids, max_new_tokens, temperature, top_p) -> output_ids
 """
 from abc import ABC, abstractmethod
+import json
+import os
 
 import torch
 import torch.nn.functional as F
@@ -28,6 +30,29 @@ from forge.engine.engine_common import (
 )
 from forge.model_loader import unpack_output_with_kv
 from forge.evolution.auto_targets import self_improve
+from forge.decoding.spec_adapt import SpecAdaptController, spec_adapt_enabled
+
+
+def _load_spec_draft_vocab(source=None) -> list[int] | None:
+    """Load an optional restricted draft vocabulary (openset X1-style).
+
+    ``source`` may be a list/tuple/set of token ids or a JSON file containing
+    either a list or ``{"token_ids": [...]}``/``{"vocab": [...]}``.  When
+    omitted, ``FORGE_SPEC_DRAFT_VOCAB`` supplies the JSON path.
+    """
+    if source is None:
+        source = os.environ.get("FORGE_SPEC_DRAFT_VOCAB")
+    if not source:
+        return None
+    if isinstance(source, torch.Tensor):
+        return sorted({int(x) for x in source.flatten().tolist() if int(x) >= 0})
+    if isinstance(source, (list, tuple, set, frozenset)):
+        return sorted({int(x) for x in source if int(x) >= 0})
+    with open(source, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if isinstance(data, dict):
+        data = data.get("token_ids", data.get("vocab", []))
+    return sorted({int(x) for x in data if int(x) >= 0})
 
 
 def _sample_from_logits(
@@ -1089,12 +1114,26 @@ class MTPSelfSpecDecoding(DecodingStrategy):
     """
 
     def __init__(self, k=7, mtp_module=None, acceptance_threshold=0.95,
-                 draft_model_ratio=0.10, replay_ssm_cache=None):
+                 draft_model_ratio=0.10, replay_ssm_cache=None,
+                 adaptive_depth: bool | None = None,
+                 draft_vocab=None, draft_vocab_fallback: bool = True):
         self.k = k
         self.mtp = mtp_module  # Optional: pre-loaded MTP module
         self.acceptance_threshold = acceptance_threshold
         self.draft_model_ratio = draft_model_ratio
         self.replay_ssm = replay_ssm_cache  # ReplaySSMCache for SSM rollback
+        # OpenSet-style measured throughput adaptation.  Verification keeps
+        # the output distribution unchanged; this only chooses how much draft
+        # work each round buys.  FORGE_SPEC_ADAPT=0 force-disables it.
+        self.adaptive_depth = (spec_adapt_enabled(default=True)
+                               if adaptive_depth is None else adaptive_depth)
+        self._spec_adapt = None
+        # Optional X1-style restricted draft vocabulary.  Verification is
+        # still full-vocabulary, so this is strictly a speed/acceptance
+        # policy; the fallback disables it in rare-token-heavy contexts.
+        self.draft_vocab_ids = _load_spec_draft_vocab(draft_vocab)
+        self.draft_vocab_fallback = bool(draft_vocab_fallback)
+        self._draft_vocab_active = False
 
     def generate(self, model, input_ids, max_new_tokens=100,
                  temperature=0.0, top_p=1.0,
@@ -1132,6 +1171,13 @@ class MTPSelfSpecDecoding(DecodingStrategy):
                       else getattr(out, "hidden_states", None))
 
         generated = 0
+        if self.adaptive_depth:
+            if self._spec_adapt is None or self._spec_adapt.max_depth != self.k:
+                self._spec_adapt = SpecAdaptController(self.k)
+            else:
+                self._spec_adapt.reset()
+        else:
+            self._spec_adapt = None
         while generated < max_new_tokens:
             # Step 1: Main model predicts token t (using KV cache, single token)
             next_logits = logits[:, -1, :] / max(temperature, 1e-5)
@@ -1152,16 +1198,55 @@ class MTPSelfSpecDecoding(DecodingStrategy):
                 ssm_checkpoint = self.replay_ssm.checkpoint()
 
             # Step 2: MTP heads predict draft tokens (parallel, from last hidden)
-            if hidden is not None:
+            active_k = (self._spec_adapt.choose_depth()
+                        if self._spec_adapt is not None else self.k)
+            active_k = max(0, min(int(active_k), int(self.k),
+                                  max_new_tokens - generated - 1))
+
+            # X1-style restricted draft vocabulary with the same 20%
+            # recent-out-of-vocabulary fallback policy.  Verification remains
+            # unrestricted, so correctness does not depend on the list.
+            vocab_index = None
+            self._draft_vocab_active = False
+            if self.draft_vocab_ids:
+                recent = ids[0, -64:].tolist()
+                vocab_set = set(self.draft_vocab_ids)
+                outside = sum(1 for t in recent if t not in vocab_set)
+                fallback = (self.draft_vocab_fallback and recent
+                            and outside / len(recent) > 0.20)
+                self._draft_vocab_active = not fallback
+                if not fallback:
+                    vocab_index = torch.tensor(
+                        self.draft_vocab_ids, dtype=torch.long,
+                        device=ids.device)
+
+            def _draft_argmax(head_out):
+                if vocab_index is None:
+                    return head_out.argmax(-1)[:, -1:]
+                vi = vocab_index
+                if vi.numel() and int(vi.max().item()) >= head_out.shape[-1]:
+                    vi = vi[vi < head_out.shape[-1]]
+                if not vi.numel():
+                    return head_out.argmax(-1)[:, -1:]
+                sub = head_out.index_select(-1, vi)
+                local = sub.argmax(-1)
+                tok = vi[local]
+                if tok.dim() == 1:
+                    tok = tok.unsqueeze(-1)
+                else:
+                    tok = tok[:, -1:]
+                return tok
+
+            if hidden is not None and active_k > 0:
                 with torch.inference_mode():
                     mtp_out = mtp(hidden[:, -1:, :])  # Use last hidden state
                 draft_tokens = [main_token]  # [1, 1]
                 if isinstance(mtp_out, (list, tuple)):
-                    for head_out in mtp_out[:self.k]:
-                        draft_tok = head_out.argmax(-1)[:, -1:]  # [B, 1]
+                    for head_out in mtp_out[:active_k]:
+                        draft_tok = _draft_argmax(head_out)  # [B, 1]
                         draft_tokens.append(draft_tok)
                 else:
-                    draft_tokens.append(mtp_out.argmax(-1)[:, -1:])
+                    draft_tokens.append(_draft_argmax(mtp_out))
             else:
                 draft_tokens = [main_token]
 
@@ -1178,13 +1263,9 @@ class MTPSelfSpecDecoding(DecodingStrategy):
             # for all i in parallel, find the first mismatch, accept the prefix,
             # and resample at the mismatch.
             n_draft = len(draft_tokens) - 1  # number of MTP-drafted tokens
-            if n_draft == 0:
-                # No drafts — just accept the main token.
-                ids = torch.cat([ids, main_token], dim=-1)
-                generated += 1
-                # logits already set for the next iteration.
-                continue
-
+            # Even at depth 0 the main token must be advanced through the
+            # target model.  A length-1 verify is therefore not redundant —
+            # it is the ordinary decode step and produces the next hidden/logits.
             verify_seq = torch.cat(draft_tokens, dim=-1)  # [B, n_draft+1]
             # First tuple entry may be None/dict on conv-first hybrid
             # stacks — scan for a seq-dim KV entry instead of [0][0].
@@ -1205,24 +1286,27 @@ class MTPSelfSpecDecoding(DecodingStrategy):
 
             # Predictions for positions 0..n_draft-1 (what should follow each
             # accepted token) vs the drafted tokens at 1..n_draft.
-            preds = verify_logits[:, :n_draft, :].argmax(-1)        # [B, n_draft]
-            draft_stack = torch.cat(draft_tokens[1:], dim=-1)       # [B, n_draft]
-            matches = (preds == draft_stack)                        # [B, n_draft]
+            if n_draft:
+                preds = verify_logits[:, :n_draft, :].argmax(-1)        # [B, n_draft]
+                draft_stack = torch.cat(draft_tokens[1:], dim=-1)       # [B, n_draft]
+                matches = (preds == draft_stack)                        # [B, n_draft]
 
-            # First mismatch index (per batch). For B=1 this is a scalar.
-            # n_accepted = number of accepted drafts (main_token + first n_accepted drafts).
-            # We take the per-batch min of the first-mismatch index so the
-            # accepted prefix is valid for every sequence in the batch.
-            # first_false[i] = index of first False in matches[i], or n_draft if all True.
-            not_match = ~matches
-            # argmax returns first True index; if row is all False, argmax returns 0.
-            any_mismatch = not_match.any(dim=-1)                    # [B]
-            first_mismatch = torch.where(
-                any_mismatch,
-                not_match.float().argmax(dim=-1),
-                torch.full_like(any_mismatch, n_draft, dtype=torch.long),
-            )                                                       # [B]
-            n_accepted = int(first_mismatch.min().item())           # accept the common prefix
+                # First mismatch index (per batch). For B=1 this is a scalar.
+                # n_accepted = number of accepted drafts (main_token + first n_accepted drafts).
+                # We take the per-batch min of the first-mismatch index so the
+                # accepted prefix is valid for every sequence in the batch.
+                # first_false[i] = index of first False in matches[i], or n_draft if all True.
+                not_match = ~matches
+                # argmax returns first True index; if row is all False, argmax returns 0.
+                any_mismatch = not_match.any(dim=-1)                    # [B]
+                first_mismatch = torch.where(
+                    any_mismatch,
+                    not_match.float().argmax(dim=-1),
+                    torch.full_like(any_mismatch, n_draft, dtype=torch.long),
+                )                                                       # [B]
+                n_accepted = int(first_mismatch.min().item())           # accept the common prefix
+            else:
+                n_accepted = 0
 
             # KV cache rollback: keep only past_len + n_accepted + 1 entries
             # (the accepted prefix). The new_past_kv tensors have length
@@ -1255,6 +1339,9 @@ class MTPSelfSpecDecoding(DecodingStrategy):
                 if rep_kv is not None:
                     past_kv = rep_kv
 
+            if self._spec_adapt is not None:
+                self._spec_adapt.record(n_draft, n_accepted)
+
             # Accepted tokens: main_token + drafts 1..n_accepted.
             accepted = verify_seq[:, :n_accepted + 1]
             ids = torch.cat([ids, accepted], dim=-1)
@@ -1274,6 +1361,15 @@ class MTPSelfSpecDecoding(DecodingStrategy):
                 break
 
         return ids
+
+    def spec_report(self) -> dict:
+        """OpenSet adaptive-depth + draft-vocabulary telemetry."""
+        d = (self._spec_adapt.stats() if self._spec_adapt is not None
+             else {"adaptive_depth": False})
+        d["draft_vocab_size"] = (len(self.draft_vocab_ids)
+                                 if self.draft_vocab_ids else 0)
+        d["draft_vocab_active"] = bool(self._draft_vocab_active)
+        return d
 
 
 class SelfSpeculativeSparse(DecodingStrategy):
@@ -1314,10 +1410,16 @@ class SelfSpeculativeSparse(DecodingStrategy):
     """
 
     def __init__(self, draft_len: int = 4, sparse_k: int = 64,
-                 replay_ssm_cache=None):
+                 replay_ssm_cache=None, adaptive_depth: bool | None = None):
         self.draft_len = draft_len
         self.sparse_k = sparse_k
         self.replay_ssm = replay_ssm_cache  # ReplaySSMCache for SSM rollback
+        # Opt-in unless FORGE_SPEC_ADAPT=1: this proposer is autoregressive,
+        # unlike zero-draft-cost MTP heads, so preserve the historical fixed
+        # depth unless the caller asks for OpenSet adaptation.
+        self.adaptive_depth = (spec_adapt_enabled(default=False)
+                               if adaptive_depth is None else adaptive_depth)
+        self._spec_adapt = None
         # Acceptance statistics (updated during generate).
         self.acceptance_rate: float = 0.0
         self._total_drafts: int = 0
@@ -1352,6 +1454,10 @@ class SelfSpeculativeSparse(DecodingStrategy):
 
         generated = 0
         _generated_tokens: list[torch.Tensor] = []
+        if self.adaptive_depth:
+            self._spec_adapt = SpecAdaptController(self.draft_len)
+        else:
+            self._spec_adapt = None
 
         while generated < max_new_tokens:
             # ── Step 1: Base token from full-attention logits ──────────
@@ -1392,13 +1498,17 @@ class SelfSpeculativeSparse(DecodingStrategy):
                 except (TypeError, ValueError):
                     self._sparse_ok = False
             draft_tokens = [base_token]
+            active_len = (self._spec_adapt.choose_depth()
+                          if self._spec_adapt is not None else self.draft_len)
+            active_len = max(0, min(int(active_len), int(self.draft_len),
+                                    max_new_tokens - generated - 1))
             # Snapshot live recurrent state — T==1 draft forwards mutate
             # conv/SSM buffers even under use_cache=False; restore before
             # the verify pass so drafts never leak into committed state.
             snap = _spec_snapshot_recurrent(model)
             try:
                 draft_kv = past_kv
-                for _ in range(self.draft_len):
+                for _ in range(active_len):
                     with torch.inference_mode():
                         if self._sparse_ok:
                             draft_out = model(
@@ -1451,19 +1561,22 @@ class SelfSpeculativeSparse(DecodingStrategy):
             # ── Step 4: Compare draft vs full-attention predictions ───
             # verify_logits[:, i, :] predicts the token after position i.
             # We compare against draft_tokens[i+1] for i in [0, n_draft).
-            preds = verify_logits[:, :n_draft, :].argmax(-1)     # [B, n_draft]
-            draft_stack = torch.cat(draft_tokens[1:], dim=-1)    # [B, n_draft]
-            matches = (preds == draft_stack)                     # [B, n_draft]
+            if n_draft:
+                preds = verify_logits[:, :n_draft, :].argmax(-1)     # [B, n_draft]
+                draft_stack = torch.cat(draft_tokens[1:], dim=-1)    # [B, n_draft]
+                matches = (preds == draft_stack)                     # [B, n_draft]
 
-            # First mismatch index (per batch).
-            not_match = ~matches
-            any_mismatch = not_match.any(dim=-1)
-            first_mismatch = torch.where(
-                any_mismatch,
-                not_match.float().argmax(dim=-1),
-                torch.full_like(any_mismatch, n_draft, dtype=torch.long),
-            )
-            n_accepted = int(first_mismatch.min().item())
+                # First mismatch index (per batch).
+                not_match = ~matches
+                any_mismatch = not_match.any(dim=-1)
+                first_mismatch = torch.where(
+                    any_mismatch,
+                    not_match.float().argmax(dim=-1),
+                    torch.full_like(any_mismatch, n_draft, dtype=torch.long),
+                )
+                n_accepted = int(first_mismatch.min().item())
+            else:
+                n_accepted = 0
 
             # ── Acceptance statistics ────────────────────────────────
             self._total_drafts += n_draft
@@ -1496,6 +1609,9 @@ class SelfSpeculativeSparse(DecodingStrategy):
                 if rep_kv is not None:
                     past_kv = rep_kv
 
+            if self._spec_adapt is not None:
+                self._spec_adapt.record(n_draft, n_accepted)
+
             # ── Step 6: Accept tokens ────────────────────────────────
             accepted = verify_seq[:, :n_accepted + 1]
             _generated_tokens.append(accepted)
@@ -1520,6 +1636,11 @@ class SelfSpeculativeSparse(DecodingStrategy):
         if ids.shape[1] > max_len:
             ids = ids[:, :max_len]
         return ids
+
+    def spec_report(self) -> dict:
+        """OpenSet adaptive-depth telemetry for diagnostics endpoints."""
+        return (self._spec_adapt.stats() if self._spec_adapt is not None
+                else {"adaptive_depth": False})
 
 
 class DoLaDecoding(DecodingStrategy):
@@ -1999,7 +2120,8 @@ class SpecBoundDecoding(DecodingStrategy):
                  exit_candidates: list[int] | None = None,
                  conf_threshold: float = 0.6,
                  draft_len: int = 4, min_draft: int = 2, max_draft: int = 8,
-                 ema_alpha: float = 0.3, replay_ssm_cache=None):
+                 ema_alpha: float = 0.3, replay_ssm_cache=None,
+                 adaptive_depth: bool | None = None):
         self.exit_layer = exit_layer
         self.exit_candidates = exit_candidates
         self.conf_threshold = conf_threshold
@@ -2009,6 +2131,12 @@ class SpecBoundDecoding(DecodingStrategy):
                               min(int(draft_len), self.max_draft))
         self.ema_alpha = float(ema_alpha)
         self.replay_ssm = replay_ssm_cache
+        # Optional OpenSet measured-depth controller.  Off by default to
+        # preserve SpecBound's paper-faithful ±1 bound adaptation unless
+        # FORGE_SPEC_ADAPT=1 or the caller opts in explicitly.
+        self.adaptive_depth = (spec_adapt_enabled(default=False)
+                               if adaptive_depth is None else adaptive_depth)
+        self._spec_adapt = None
         # Per-exit-layer acceptance EMA (untested layers read as the
         # threshold — eligible until evidence says otherwise).
         self._layer_ema: dict[int, float] = {}
@@ -2162,6 +2290,11 @@ class SpecBoundDecoding(DecodingStrategy):
             out = model(ids, use_cache=True, logits_last_only=True)
             logits, past_kv = unpack_output_with_kv(out)
         model._forge_prefill_kv = past_kv
+        if self.adaptive_depth:
+            self._spec_adapt = SpecAdaptController(
+                self.max_draft, min_depth=self.min_draft)
+        else:
+            self._spec_adapt = None
 
         while generated < max_new_tokens:
             # ── Base token: identical sampling chain to standard ────
@@ -2200,7 +2333,9 @@ class SpecBoundDecoding(DecodingStrategy):
             # mutate it even under use_cache=False.
             snap = self._snapshot_recurrent(model)
             draft_tokens = [base_token]
-            draft_budget = min(self._cur_draft,
+            chosen_draft = (self._spec_adapt.choose_depth()
+                            if self._spec_adapt is not None else self._cur_draft)
+            draft_budget = min(chosen_draft,
                                max_new_tokens - generated - 1)
             active = (list(range(self._cur_exit + 1))
                       if self._partial_ok else None)
@@ -2284,13 +2419,16 @@ class SpecBoundDecoding(DecodingStrategy):
                 self._layer_ema[self._cur_exit] = (
                     (1 - self.ema_alpha) * old_ema
                     + self.ema_alpha * frac)
-                # Adaptive bound: grow when everything was accepted.
-                if n_accepted == n_draft:
-                    self._cur_draft = min(self._cur_draft + 1,
-                                          self.max_draft)
-                else:
-                    self._cur_draft = max(self._cur_draft - 1,
-                                          self.min_draft)
+                # Adaptive bound: grow when everything was accepted.  When
+                # the OpenSet controller owns depth selection, keep the
+                # paper heuristic inactive rather than fighting it.
+                if self._spec_adapt is None:
+                    if n_accepted == n_draft:
+                        self._cur_draft = min(self._cur_draft + 1,
+                                              self.max_draft)
+                    else:
+                        self._cur_draft = max(self._cur_draft - 1,
+                                              self.min_draft)
                 self._cur_exit = self._select_exit_layer(candidates)
 
             # ── Emit accepted tokens (same per-token guards as std) ─
@@ -2352,6 +2490,9 @@ class SpecBoundDecoding(DecodingStrategy):
                 if rep_kv is not None:
                     past_kv = rep_kv
 
+            if self._spec_adapt is not None:
+                self._spec_adapt.record(n_draft, n_accepted)
+
             if stop:
                 break
 
@@ -2371,6 +2512,11 @@ class SpecBoundDecoding(DecodingStrategy):
         if ids.shape[1] > max_len:
             ids = ids[:, :max_len]
         return ids
+
+    def spec_report(self) -> dict:
+        """OpenSet adaptive-depth telemetry for diagnostics endpoints."""
+        return (self._spec_adapt.stats() if self._spec_adapt is not None
+                else {"adaptive_depth": False})
 
 
 def build_decoding(strategy: str = "standard", **kwargs) -> DecodingStrategy:

@@ -20,6 +20,7 @@ rules) · `.devin/config.json` (machine-readable env facts).
 - **docs/COMPETITIVE_AUDIT_2026-10-31.md** — External-model competitive audit driving directives + eval anchors
 - **docs/evolve_research.md** — Evolve-loop web-research digest (referenced by `forge/evolution/research.py`)
 - **docs/FLUX_IMPROVEMENT_ROADMAP.md** — FluxLM RSI-loop improvement roadmap (R54+)
+- **docs/OPENSET_LLM_PORT.md** — portable openset-llm algorithms integrated into ForgeEngine + explicit non-ported/deferred pieces
 
 ## Design Documents (`docs/design/`)
 - **V14_RSI_DESIGN.md** — ForgeLM V14-RSI ~2.5B RSI-loop coder design (preset `forgelm_v14_rsi`)

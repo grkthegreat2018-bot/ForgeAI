@@ -4454,3 +4454,8 @@ esearch/checkpoints/rsi_spark_run1; staged candidates C:\forge_spool.
 - Fixed directory-checkpoint weight swap: _load_state_dict_on_device now resolves HF-style dirs to inner model.safetensors — was raising mid-swap, forcing full 45-50s engine reload after every demote.
 - Verified GRPO data path is clean: ref-fill reference code does NOT leak into GRPO groups (groups use student rollouts only); ref-fills only affect SFT export.
 - New run 967fdd: 5 epochs x 8 tasks = full 40-task train pool coverage, frozen-eval gate active.
+
+
+## 2026-12-04 — openset-llm port
+
+Implemented portable pieces, no tests run per user request. Canonical notes: docs/OPENSET_LLM_PORT.md. Shipped: spec_adapt adaptive depth (MTP default, SelfSpeculativeSparse/SpecBound opt-in); X1 restricted MTP draft vocab + rare-token fallback; OpenSet memory/context resource policy; kvq.py KVQ4/5/6 bit-packed codec + PreAllocatedKVCache integration; cost-aware prefix eviction; completed chunk-boundary reverse index; opt-in sealed disk prefix resume. Deferred honestly: AVX/PTQ1 CPU kernels, direct low-bit attention kernel, exact X2 serial-prefill multistream semantics. Validation so far: py_compile + small synthetic/controller probes only.

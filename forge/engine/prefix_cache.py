@@ -22,9 +22,12 @@ lookup key), so hash collisions cannot corrupt generation.
 from __future__ import annotations
 
 import hashlib
+import io
 import logging
+import os
 import struct
 from collections import OrderedDict
+from pathlib import Path
 
 import torch
 
@@ -479,13 +482,20 @@ class ChunkedPrefixCache:
     """
 
     def __init__(self, max_entries: int = _DEFAULT_MAX_ENTRIES,
-                 chunk_size: int = _LMCACHE_CHUNK_SIZE):
+                 chunk_size: int = _LMCACHE_CHUNK_SIZE,
+                 eviction: str = "lru"):
+        if eviction not in ("lru", "cost"):
+            raise ValueError("eviction must be 'lru' or 'cost'")
         self.max_entries = max_entries
         self.chunk_size = chunk_size
+        self.eviction = eviction
         # key = full-prefix rolling hash -> entry dict
         self._cache: OrderedDict[int, dict] = OrderedDict()
-        # Reverse index: prefix-hash -> full-prefix-hash (for longest-prefix
-        # matching we scan the keys; with <= max_entries this is cheap).
+        # Reverse index: chunk-boundary prefix-hash -> (owning full-prefix
+        # hash, boundary length).  Entries are stored once at their full
+        # length; lookups at a shorter boundary slice the owner's KV instead
+        # of duplicating tensors for every checkpoint.
+        self._prefix_index: dict[int, tuple[int, int]] = {}
         self._hits = 0
         self._misses = 0
         self._partial_hits = 0
@@ -505,6 +515,7 @@ class ChunkedPrefixCache:
             self._misses += 1
             return None
         self._cache.move_to_end(key)
+        entry["hits"] = entry.get("hits", 0) + 1
         self._hits += 1
         return (entry["length"], entry["kv"])
 
@@ -532,9 +543,29 @@ class ChunkedPrefixCache:
             "kv": value,
             "token_ids": token_ids,
             "conv_snap": conv_snap,
+            "hits": 0,
         }
+        if token_ids:
+            hashes = self.prefix_hashes(token_ids)
+            for i, h in enumerate(hashes):
+                end = min((i + 1) * self.chunk_size, len(token_ids))
+                self._prefix_index[h] = (hash_key, end)
         while len(self._cache) > self.max_entries:
-            self._cache.popitem(last=False)
+            if self.eviction == "cost":
+                # OpenSet checkpoint-pool policy: retain entries with the
+                # highest expected recompute savings, hit_rate * tokens_saved.
+                victim = min(
+                    self._cache,
+                    key=lambda k: ((self._cache[k].get("hits", 0) + 1)
+                                   * max(1, self._cache[k].get("length", 1))),
+                )
+                self._cache.pop(victim)
+            else:
+                victim, _ = self._cache.popitem(last=False)
+            self._prefix_index = {
+                h: owner for h, owner in self._prefix_index.items()
+                if owner[0] != victim
+            }
 
     def __contains__(self, key):
         k = key[0] if isinstance(key, tuple) else key
@@ -590,15 +621,26 @@ class ChunkedPrefixCache:
         for i in range(len(hashes) - 1, -1, -1):
             h = hashes[i]
             entry = self._cache.get(h)
+            owner_key = h
             if entry is None:
+                owner = self._prefix_index.get(h)
+                if owner is None:
+                    continue
+                owner_key = owner[0]
+                entry = self._cache.get(owner_key)
+                if entry is None:
+                    continue
+            matched_len = min((i + 1) * self.chunk_size, len(token_ids),
+                              int(entry.get("length", 0)))
+            if matched_len <= 0:
                 continue
-            matched_len = min((i + 1) * self.chunk_size, len(token_ids))
             # Verify token equality on the matched prefix.
             stored_tokens = entry.get("token_ids")
             if stored_tokens is not None and stored_tokens[:matched_len] != token_ids[:matched_len]:
                 continue  # hash collision — skip
             # Move to MRU and return sliced KV.
-            self._cache.move_to_end(h)
+            self._cache.move_to_end(owner_key)
+            entry["hits"] = entry.get("hits", 0) + 1
             if matched_len < entry["length"]:
                 self._partial_hits += 1
                 kv = _slice_past_kv(entry["kv"], matched_len)
@@ -620,11 +662,206 @@ class ChunkedPrefixCache:
             "entries": len(self._cache),
             "max_entries": self.max_entries,
             "chunk_size": self.chunk_size,
+            "eviction": self.eviction,
             "hits": self._hits,
             "misses": self._misses,
             "partial_hits": self._partial_hits,
             "hit_rate": self._hits / total if total > 0 else 0,
         }
+
+
+# ── openset-llm style sealed disk resume ────────────────────────────────────
+
+_RESUME_MAGIC = b"RSMSEAL1"
+_RESUME_LEN = struct.Struct("<Q")
+
+
+def _state_to_cpu(obj):
+    if torch.is_tensor(obj):
+        return obj.detach().cpu().clone()
+    if isinstance(obj, tuple):
+        return tuple(_state_to_cpu(x) for x in obj)
+    if isinstance(obj, list):
+        return [_state_to_cpu(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _state_to_cpu(v) for k, v in obj.items()}
+    return obj
+
+
+def _state_to_device(obj, device):
+    if torch.is_tensor(obj):
+        return obj.to(device)
+    if isinstance(obj, tuple):
+        return tuple(_state_to_device(x, device) for x in obj)
+    if isinstance(obj, list):
+        return [_state_to_device(x, device) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _state_to_device(v, device) for k, v in obj.items()}
+    return obj
+
+
+class DiskResumeChunkedPrefixCache(ChunkedPrefixCache):
+    """Chunked prefix cache with sealed, atomic cross-process resume files.
+
+    This ports openset-llm's resume-storage policy onto Forge's existing
+    token-verified chunked cache:
+
+    * state files are written to ``*.tmp`` and atomically renamed;
+    * each file ends with a 16-byte ``RSMSEAL1`` + payload-length seal;
+    * only complete sealed files are loaded (a crash mid-write is invisible);
+    * token ids are stored in the payload and verified again after load;
+    * an environment fingerprint in the filename prevents accidental reuse
+      across models/checkpoint formats.
+
+    The feature is opt-in because large KV states are sequential-file data:
+    good on this workspace's D: SMR drive, but still expensive enough that it
+    should not be enabled silently.
+    """
+
+    def __init__(self, max_entries: int = _DEFAULT_MAX_ENTRIES,
+                 chunk_size: int = _LMCACHE_CHUNK_SIZE,
+                 directory: str | os.PathLike | None = None,
+                 env_fingerprint: str = "", device: str = "cpu",
+                 max_files: int = 128, eviction: str = "cost"):
+        super().__init__(max_entries=max_entries, chunk_size=chunk_size,
+                         eviction=eviction)
+        self.directory = Path(directory or os.environ.get(
+            "FORGE_RESUME_DIR", ".devin/prefix_resume"))
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.env_fingerprint = env_fingerprint
+        self.device = device
+        self.max_files = max(1, int(max_files))
+        self.disk_hits = 0
+        self.disk_writes = 0
+
+    def _file_for(self, token_ids: list[int]) -> Path:
+        raw = struct.pack(f"<{len(token_ids)}i", *token_ids)
+        h = hashlib.blake2b(digest_size=16)
+        h.update(self.env_fingerprint.encode("utf-8", errors="replace"))
+        h.update(b"\0")
+        h.update(raw)
+        return self.directory / f"prefix-{h.hexdigest()}.rsm"
+
+    def _write_state(self, token_ids, length, kv, conv_snap) -> None:
+        payload = {
+            "format": 1,
+            "token_ids": [int(t) for t in token_ids],
+            "length": int(length),
+            "kv": _state_to_cpu(kv),
+            "conv_snap": _state_to_cpu(conv_snap),
+        }
+        buf = io.BytesIO()
+        torch.save(payload, buf)
+        raw = buf.getvalue()
+        path = self._file_for(token_ids)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        with open(tmp, "wb") as f:
+            f.write(raw)
+            f.write(_RESUME_MAGIC)
+            f.write(_RESUME_LEN.pack(len(raw)))
+        os.replace(tmp, path)
+        # Boundary aliases let a longer later prompt discover this state at
+        # the divergence checkpoint without duplicating the KV payload.
+        if token_ids:
+            for end in range(self.chunk_size, len(token_ids), self.chunk_size):
+                alias = self._file_for(token_ids[:end]).with_suffix(".ptr")
+                atmp = alias.with_suffix(".ptr.tmp")
+                try:
+                    atmp.write_text(path.name, encoding="ascii")
+                    os.replace(atmp, alias)
+                except OSError:
+                    pass
+        self.disk_writes += 1
+        self._prune_files()
+
+    def _read_state(self, path: Path):
+        try:
+            data = path.read_bytes()
+            if len(data) < 16 or data[-16:-8] != _RESUME_MAGIC:
+                return None
+            n = _RESUME_LEN.unpack(data[-8:])[0]
+            if n != len(data) - 16:
+                return None
+            return torch.load(io.BytesIO(data[:n]), map_location="cpu",
+                              weights_only=True)
+        except (OSError, EOFError, RuntimeError, ValueError):
+            return None
+
+    def _prune_files(self) -> None:
+        files = sorted(self.directory.glob("prefix-*.rsm"),
+                       key=lambda p: p.stat().st_mtime if p.exists() else 0)
+        excess = len(files) - self.max_files
+        for path in files[:max(0, excess)]:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        live = {p.name for p in self.directory.glob("prefix-*.rsm")}
+        for alias in self.directory.glob("prefix-*.ptr"):
+            try:
+                if alias.read_text(encoding="ascii").strip() not in live:
+                    alias.unlink()
+            except (OSError, UnicodeError):
+                pass
+
+    def put(self, key, value, length: int = 0, conv_snap=None):
+        super().put(key, value, length=length, conv_snap=conv_snap)
+        token_ids = key[1] if isinstance(key, tuple) and len(key) > 1 else None
+        if token_ids and int(length) == len(token_ids):
+            try:
+                self._write_state(token_ids, length, value, conv_snap)
+            except Exception as exc:  # disk persistence is opportunistic
+                logger.warning("prefix resume write failed: %s", exc)
+
+    def lookup_longest_prefix(self, ids: torch.Tensor):
+        hit = super().lookup_longest_prefix(ids)
+        if hit is not None or ids.shape[1] <= 16:
+            return hit
+        token_ids = ids[0].cpu().tolist()
+        # Try chunk-aligned query prefixes from longest to shortest.  This is
+        # the same divergence-point resume rule as the in-memory cache.
+        for end in range((len(token_ids) // self.chunk_size) * self.chunk_size,
+                         0, -self.chunk_size):
+            prefix = token_ids[:end]
+            state_path = self._file_for(prefix)
+            payload = self._read_state(state_path)
+            if payload is None:
+                alias = state_path.with_suffix(".ptr")
+                try:
+                    target = alias.read_text(encoding="ascii").strip()
+                except (OSError, UnicodeError):
+                    target = ""
+                if target and Path(target).name == target and target.endswith(".rsm"):
+                    payload = self._read_state(self.directory / target)
+            if payload is None:
+                continue
+            stored_tokens = payload.get("token_ids") or []
+            if stored_tokens[:end] != prefix:
+                continue
+            kv = _state_to_device(payload.get("kv"), self.device)
+            conv_snap = _state_to_device(payload.get("conv_snap"), self.device)
+            length = int(payload.get("length", end))
+            if length != end:
+                kv = _slice_past_kv(kv, end)
+                conv_snap = None
+            hashes = self.prefix_hashes(prefix)
+            if hashes:
+                super().put((hashes[-1], prefix), kv, end, conv_snap=conv_snap)
+            self.disk_hits += 1
+            self._hits += 1
+            self._misses = max(0, self._misses - 1)  # super() pre-counted the memory miss
+            return end, kv, conv_snap
+        return None
+
+    def stats(self) -> dict:
+        d = super().stats()
+        d.update({
+            "type": "disk_resume_chunked",
+            "directory": str(self.directory),
+            "disk_hits": self.disk_hits,
+            "disk_writes": self.disk_writes,
+        })
+        return d
 
 
 # ── Semantic KV anchors (FreeToken-style, R&D round 15) ────────────────────

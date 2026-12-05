@@ -54,6 +54,9 @@ class ActivationConfig:
     use_triton_conv: bool = False
     use_prefix_cache: bool = False
     use_chunked_prefix_cache: bool = False  # R&D14: LMCache rolling-hash
+    use_cost_aware_prefix_cache: bool = False  # openset: hit-rate*token eviction
+    use_disk_prefix_cache: bool = False     # openset: sealed atomic resume files
+    use_resource_policy: bool = False       # openset: memory/context spec guard
     use_cache_blend: bool = False           # R&D14: LMCache CacheBlend
     kv_cache_tokens: int | None = None
     use_chunked_prefill: bool = False

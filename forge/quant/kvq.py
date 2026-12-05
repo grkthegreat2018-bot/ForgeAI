@@ -1,0 +1,201 @@
+"""KVQ — Lloyd-Max low-bit KV quantization inspired by openset-llm.
+
+This is a PyTorch port of the openset ``kvq.h`` ideas rather than a binary
+copy of the AVX row format: K and V rows are optionally Hadamard-rotated,
+scalar-quantized with Gaussian Lloyd-Max codebooks at 4/5/6 bits, packed into
+a real little-endian bitstream, and reconstructed on read.  The packed row is
+the persistent representation; packed nibbles/words are never exposed as
+attention values.
+
+The implementation is device-generic torch code (CUDA and CPU).  Bits are
+packed in groups of eight values, so every group occupies exactly ``bits``
+bytes regardless of head_dim.
+"""
+from __future__ import annotations
+
+import math
+
+import torch
+
+# The C implementation scales integer Lloyd-Max levels by KVQ_UNIT=0.025.
+# This port stores floating-point levels directly in standard-deviation units,
+# so no integer-unit scale is needed in the hot path.
+_VALID_BITS = (4, 5, 6)
+
+
+def _nearest_unit(x: float) -> int:
+    return max(0, int(round(x)))
+
+
+def gaussian_lloydmax(bits: int) -> tuple[list[float], list[float]]:
+    """Lloyd-Max levels and thresholds for the positive half of N(0,1).
+
+    Uses a moment-matching construction rather than a runtime optimiser:
+    quantile centers over the positive half-normal distribution, then three
+    Lloyd iterations to settle thresholds/centroids.  The full signed level
+    is encoded by one sign bit plus ``bits-1`` magnitude bits, matching
+    openset's KVQ layout.
+    """
+    if bits not in _VALID_BITS:
+        raise ValueError(f"unsupported KVQ bit width {bits}; expected 4/5/6")
+    nmag = 1 << (bits - 1)
+    # Initial positive half-normal quantile centers.  erfinv is available in
+    # torch and avoids a scipy dependency.
+    probs = (torch.arange(nmag, dtype=torch.float64) + 0.5) / nmag
+    z = math.sqrt(2.0) * torch.erfinv(probs)
+    levels = z.tolist()
+    for _ in range(4):
+        thresholds = [(levels[i] + levels[i + 1]) * 0.5
+                      for i in range(nmag - 1)]
+        new_levels = []
+        edges = [0.0] + thresholds + [10.0]
+        # Half-normal bin means: sqrt(2/pi)*(exp(-a²/2)-exp(-b²/2))/(erf(b/sqrt2)-erf(a/sqrt2)).
+        c = math.sqrt(2.0 / math.pi)
+        for a, b in zip(edges[:-1], edges[1:]):
+            num = c * (math.exp(-0.5 * a * a) - math.exp(-0.5 * b * b))
+            den = math.erf(b / math.sqrt(2.0)) - math.erf(a / math.sqrt(2.0))
+            new_levels.append(num / max(den, 1e-12))
+        # Guard the tail and monotonicity.
+        if not all(new_levels[i] < new_levels[i + 1] for i in range(nmag - 1)):
+            break
+        levels = new_levels
+    thresholds = [(levels[i] + levels[i + 1]) * 0.5
+                  for i in range(nmag - 1)]
+    return levels, thresholds
+
+
+_LM_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _lm_tables(bits: int, device, dtype) -> tuple[torch.Tensor, torch.Tensor]:
+    key = (bits, str(device), str(dtype))
+    if key not in _LM_CACHE:
+        levels, thresholds = gaussian_lloydmax(bits)
+        lv = torch.tensor(levels, device=device, dtype=torch.float32)
+        th = torch.tensor(thresholds, device=device, dtype=torch.float32)
+        _LM_CACHE[key] = (lv, th)
+    return _LM_CACHE[key]
+
+
+def fwht_lastdim(x: torch.Tensor) -> torch.Tensor:
+    """Orthonormal fast Walsh-Hadamard transform over the last dimension."""
+    n = x.shape[-1]
+    if n <= 1 or (n & (n - 1)):
+        return x
+    y = x.float()
+    h = 1
+    while h < n:
+        y = y.reshape(*y.shape[:-1], n // (2 * h), 2, h)
+        a = y[..., 0, :]
+        b = y[..., 1, :]
+        y = torch.stack((a + b, a - b), dim=-2).reshape(*x.shape[:-1], n)
+        h *= 2
+    return y / math.sqrt(n)
+
+
+def pad_head_dim(x: torch.Tensor, multiple: int = 8) -> torch.Tensor:
+    d = x.shape[-1]
+    pad = (-d) % multiple
+    if pad:
+        x = torch.nn.functional.pad(x, (0, pad))
+    return x
+
+
+def pack_codes(codes: torch.Tensor, bits: int) -> torch.Tensor:
+    """Pack uint8 codes [..., D] into little-endian rows [..., D*bits/8].
+
+    ``D`` must be a multiple of eight.  Packing is vectorised across rows;
+    the static bit loops are tiny (32/40/48 operations for 4/5/6 bits).
+    """
+    if codes.dtype != torch.uint8:
+        codes = codes.to(torch.uint8)
+    d = codes.shape[-1]
+    if d % 8:
+        raise ValueError("pack_codes requires last dimension to be a multiple of 8")
+    grouped = codes.reshape(*codes.shape[:-1], d // 8, 8)
+    out = torch.zeros(*codes.shape[:-1], d // 8, bits,
+                      dtype=torch.uint8, device=codes.device)
+    for value_i in range(8):
+        for bit_i in range(bits):
+            bit = ((grouped[..., value_i] >> bit_i) & 1).to(torch.uint8)
+            pos = value_i * bits + bit_i
+            out[..., pos // 8] |= bit << (pos % 8)
+    return out.reshape(*codes.shape[:-1], (d * bits) // 8)
+
+
+def unpack_codes(packed: torch.Tensor, bits: int, dim: int) -> torch.Tensor:
+    """Inverse of :func:`pack_codes`; returns uint8 codes [..., dim]."""
+    if dim % 8:
+        raise ValueError("unpack_codes requires dim to be a multiple of 8")
+    row_bytes = (dim * bits) // 8
+    grouped = packed[..., :row_bytes].reshape(*packed.shape[:-1], dim // 8, bits)
+    out = torch.zeros(*packed.shape[:-1], dim // 8, 8,
+                      dtype=torch.uint8, device=packed.device)
+    for value_i in range(8):
+        val = torch.zeros_like(grouped[..., 0])
+        for bit_i in range(bits):
+            pos = value_i * bits + bit_i
+            bit = (grouped[..., pos // 8] >> (pos % 8)) & 1
+            val |= bit.to(torch.uint8) << bit_i
+        out[..., value_i] = val
+    return out.reshape(*packed.shape[:-1], dim)
+
+
+def quantize_rows(x: torch.Tensor, bits: int, rotate: bool = True):
+    """Quantize rows [..., D] to packed codes and fp32 gains.
+
+    Returns ``(packed_uint8, gains_fp32, padded_dim, rotated)``.  Gains are
+    least-squares row gains; indices are chosen from RMS-normalized Lloyd-Max
+    Gaussian thresholds exactly as in openset's scalar quantizer.
+    """
+    if bits not in _VALID_BITS:
+        raise ValueError(f"unsupported KVQ bit width {bits}; expected 4/5/6")
+    orig_dtype = x.dtype
+    d = x.shape[-1]
+    xpad = pad_head_dim(x, 8)
+    padded_dim = xpad.shape[-1]
+    rotated = bool(rotate and (d & (d - 1)) == 0)
+    xf = xpad.float()
+    if rotated:
+        xf = fwht_lastdim(xf)
+
+    absx = xf.abs()
+    rms = xf.square().mean(dim=-1, keepdim=True).sqrt().clamp(min=1e-8)
+    lv, th = _lm_tables(bits, x.device, torch.float32)
+    z = absx / rms
+    # Count threshold crossings -> magnitude index. broadcasting th [n-1]
+    idx = (z.unsqueeze(-1) > th).sum(dim=-1).to(torch.uint8)
+    mag = lv[idx.long()]
+    denom = mag.square().sum(dim=-1, keepdim=True).clamp(min=1e-12)
+    gain = ((absx * mag).sum(dim=-1, keepdim=True) / denom).float()
+
+    sign = (xf < 0).to(torch.uint8) << (bits - 1)
+    codes = idx | sign
+    packed = pack_codes(codes, bits)
+    return packed, gain, padded_dim, rotated, orig_dtype
+
+
+def dequantize_rows(packed: torch.Tensor, gains: torch.Tensor, bits: int,
+                    padded_dim: int, head_dim: int, dtype: torch.dtype,
+                    rotated: bool = True) -> torch.Tensor:
+    """Reconstruct rows quantized by :func:`quantize_rows`."""
+    lv, _ = _lm_tables(bits, packed.device, torch.float32)
+    codes = unpack_codes(packed, bits, padded_dim)
+    mag_idx = (codes & ((1 << (bits - 1)) - 1)).long()
+    sign = (codes >> (bits - 1)) & 1
+    mag = lv[mag_idx] * gains.float()
+    sign_mul = 1.0 - 2.0 * sign.float()
+    xf = mag * sign_mul
+    if rotated and (head_dim & (head_dim - 1)) == 0:
+        # fwht is self-inverse for an orthonormal transform; crop first so
+        # the rotation length is the original head_dim, not the bit padding.
+        full = xf.clone()
+        full[..., :head_dim] = fwht_lastdim(xf[..., :head_dim])
+        xf = full
+    return xf[..., :head_dim].to(dtype)
+
+
+def bits_per_value_bytes(bits: int) -> float:
+    if bits not in _VALID_BITS:
+        raise ValueError(f"unsupported KVQ bit width {bits}; expected 4/5/6")
+    return bits / 8.0

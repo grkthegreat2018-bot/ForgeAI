@@ -262,6 +262,31 @@ Honest residuals — NOT guaranteed:
   outside paths is a file-existence oracle only.
 
 
+## OpenSet-LLM Portable Integration (2026-12-04)
+
+Canonical implementation notes live in `docs/OPENSET_LLM_PORT.md`.
+- `forge/decoding/spec_adapt.py`: measured adaptive speculation depth
+  (acceptance posterior + cost EMA + hysteresis/exploration). Enabled by
+  default for zero-draft-cost `MTPSelfSpecDecoding`; opt-in elsewhere via
+  `FORGE_SPEC_ADAPT=1` or constructor flags. Verification still decides
+  outputs.
+- `MTPSelfSpecDecoding(draft_vocab=...)` / `FORGE_SPEC_DRAFT_VOCAB`:
+  X1-style restricted draft vocabulary with >20% recent-out-of-vocab
+  fallback; verification remains full-vocabulary.
+- `forge/engine/resource_policy.py` + `use_resource_policy`: OpenSet
+  serve-style memory/context speculation guard (VRAM on CUDA, RAM on CPU),
+  conservative unknown-KV treatment, `FORGE_SPEC_FORCE=1` override.
+- `forge/quant/kvq.py` + `forge/model/kv_cache.py`: KVQ4/5/6 true bit-packed
+  Lloyd-Max KV storage for `PreAllocatedKVCache` / loader path. Current
+  attention dequantizes before SDPA; do not claim direct low-bit attention
+  speed until a fused kernel exists.
+- `forge/engine/prefix_cache.py`: cost-aware chunked-prefix eviction,
+  completed chunk-boundary reverse indexing, and opt-in sealed atomic disk
+  resume (`use_disk_prefix_cache=True`, `FORGE_RESUME_DIR` override).
+- CPU AVX/PTQ1 kernels, direct low-bit attention, and exact OpenSet X2
+  multistream semantics are explicitly deferred — see the port notes before
+  duplicating analysis.
+
 ## Current Canonical Layout
 
 Production code: `forge/` (was `research/`, migrated commit f1a7542)

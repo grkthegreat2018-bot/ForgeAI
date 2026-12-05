@@ -1,5 +1,6 @@
 """Feature activation, quantization, and warmup mixin for ForgeEngine."""
 import os
+from dataclasses import replace
 from pathlib import Path
 
 import torch
@@ -34,7 +35,12 @@ from .innovations import (
 )
 from .kv.cacheblend import CacheBlend
 from .kv_backend import build_kv_cache
-from .prefix_cache import ChunkedPrefixCache, LRUPrefixCache
+from .prefix_cache import (
+    ChunkedPrefixCache,
+    DiskResumeChunkedPrefixCache,
+    LRUPrefixCache,
+)
+from .resource_policy import evaluate_resource_policy
 
 
 class _ActivationMixin:
@@ -171,6 +177,29 @@ class _ActivationMixin:
         self._require_awake()
         feature_flags = config.feature_flags
 
+        # openset-llm serve-style resource policy: memory/context decides
+        # whether speculation is safe and which default depth is available.
+        # The effective (possibly degraded) decoding is what gets activated.
+        self._resource_policy = None
+        self._resource_spec_depth = None
+        if feature_flags.get("use_resource_policy", False):
+            current = getattr(getattr(self, "hotswap", None), "current", None)
+            ctx = getattr(current, "max_context_tokens", None)
+            policy = evaluate_resource_policy(
+                device=self.device, kv_cache=config.kv_cache,
+                decoding=config.decoding, context_tokens=ctx,
+                kv_bits=config.kv_bits)
+            self._resource_policy = policy.to_dict()
+            self._resource_spec_depth = policy.spec_depth
+            if policy.effective_decoding != config.decoding:
+                config = replace(config, decoding=policy.effective_decoding)
+                self._log("Resource policy: speculation disabled "
+                          f"({policy.reason}); effective decoding=standard",
+                          level="warn")
+            else:
+                self._log(f"Resource policy: {policy.reason}; "
+                          f"spec_depth={policy.spec_depth}")
+
         self._activate_core_innovations(
             config.quantize, config.mrl_keep_ratio, config.kv_cache,
             config.kv_bits, feature_flags)
@@ -185,6 +214,13 @@ class _ActivationMixin:
 
         # Store activation parameters for level-2 wake re-activation.
         self._last_activation_params = config.to_dict()
+
+    def resource_policy_report(self) -> dict:
+        """Effective OpenSet memory/context policy from the last activation."""
+        d = dict(getattr(self, "_resource_policy", None) or {"enabled": False})
+        d["active_decoding"] = getattr(getattr(self, "decoding", None),
+                                       "name", "standard")
+        return d
 
     def _activate_core_innovations(self, quantize, mrl_keep_ratio, kv_cache,
                                    kv_bits, feature_flags):
@@ -439,7 +475,7 @@ class _ActivationMixin:
     def _activate_decoding(self, decoding):
         decode_kwargs = {}
         if decoding == "mtp_selfspec":
-            decode_kwargs["k"] = 4
+            decode_kwargs["k"] = int(getattr(self, "_resource_spec_depth", None) or 4)
             if hasattr(self.model, "mtp_head"):
                 decode_kwargs["mtp_module"] = self.model.mtp_head
             else:
@@ -674,13 +710,43 @@ class _ActivationMixin:
 
         # Prefix caching — bounded LRU by default; ChunkedPrefixCache
         # (LMCache-style rolling-hash, R&D14) when use_chunked_prefix_cache.
-        if feature_flags["use_prefix_cache"]:
-            use_chunked = feature_flags.get("use_chunked_prefix_cache", False)
+        # openset-llm ports add cost-aware eviction and sealed disk resume.
+        if (feature_flags["use_prefix_cache"]
+                or feature_flags.get("use_cost_aware_prefix_cache", False)
+                or feature_flags.get("use_disk_prefix_cache", False)):
+            use_chunked = (feature_flags.get("use_chunked_prefix_cache", False)
+                           or feature_flags.get("use_cost_aware_prefix_cache", False)
+                           or feature_flags.get("use_disk_prefix_cache", False))
             if use_chunked:
-                if not isinstance(self._prefix_cache, ChunkedPrefixCache):
-                    self._prefix_cache = ChunkedPrefixCache(max_entries=64)
-                self._log("Prefix caching: active (ChunkedPrefixCache, "
-                          "256-token rolling hash)")
+                eviction = ("cost" if feature_flags.get(
+                    "use_cost_aware_prefix_cache", False) else "lru")
+                if feature_flags.get("use_disk_prefix_cache", False):
+                    model_dtype = getattr(self.model, "dtype", None)
+                    if model_dtype is None:
+                        try:
+                            model_dtype = next(self.model.parameters()).dtype
+                        except (StopIteration, AttributeError):
+                            model_dtype = ""
+                    fp = "|".join(str(x) for x in (
+                        getattr(self, "checkpoint_path", ""),
+                        getattr(getattr(self.model, "config", None), "name", ""),
+                        model_dtype,
+                        getattr(self, "quantize", ""),
+                    ))
+                    if not isinstance(self._prefix_cache, DiskResumeChunkedPrefixCache):
+                        self._prefix_cache = DiskResumeChunkedPrefixCache(
+                            max_entries=64, eviction=eviction,
+                            env_fingerprint=fp, device=str(self.device))
+                    self._log("Prefix caching: active (sealed disk resume, "
+                              f"{eviction} eviction)")
+                elif type(self._prefix_cache) is not ChunkedPrefixCache:
+                    self._prefix_cache = ChunkedPrefixCache(
+                        max_entries=64, eviction=eviction)
+                    self._log("Prefix caching: active (ChunkedPrefixCache, "
+                              f"256-token rolling hash, {eviction} eviction)")
+                elif self._prefix_cache.eviction != eviction:
+                    self._prefix_cache = ChunkedPrefixCache(
+                        max_entries=64, eviction=eviction)
             else:
                 if not isinstance(self._prefix_cache, LRUPrefixCache):
                     self._prefix_cache = LRUPrefixCache(max_entries=64)

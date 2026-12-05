@@ -44,8 +44,14 @@ class PreAllocatedKVCache:
         self.max_seq_len = max_seq_len
         self.n_layers = n_layers
         self.position = 0  # current fill position (shared across layers)
-        self.quantize = quantize  # "none", "int8", "int4"
+        self.quantize = quantize  # "none", "int8", "int4", "kv4", "kv5", "kv6"
         self._dtype = dtype
+        self.head_dim = head_dim
+        self._kvq_bits = (int(quantize[-1]) if quantize in ("kv4", "kv5", "kv6")
+                          else 0)
+        self._kvq_store_dim = 0
+        self._kvq_padded_dim = 0
+        self._kvq_rotate = bool(head_dim and (head_dim & (head_dim - 1)) == 0)
         # int4: packed nibbles in uint8 (Q6/Q77 — per-channel K, per-token
         # V, verified ~lossless at 4-bit on full-attn layers). K channel
         # scales are a RUNNING absmax [B,nkv,1,D]; when a new token grows
@@ -83,7 +89,19 @@ class PreAllocatedKVCache:
             if head_dim % 2:
                 raise ValueError("int4 KV cache requires even head_dim")
             self._k4_absmax = []
+        elif self._kvq_bits:
+            # KVQ (openset-llm port): true bit-packed rows.  Eight scalar
+            # values occupy exactly ``bits`` bytes; row gains are fp32.
+            cache_dtype = torch.uint8
+            scale_dtype = torch.float32
+            padded = ((head_dim + 7) // 8) * 8
+            self._kvq_padded_dim = padded
+            self._kvq_store_dim = (padded * self._kvq_bits) // 8
         else:
+            if quantize != "none":
+                raise ValueError(
+                    f"unknown preallocated KV quantization {quantize!r}; "
+                    "expected none/int8/int4/kv4/kv5/kv6")
             cache_dtype = dtype
             scale_dtype = dtype
 
@@ -101,7 +119,12 @@ class PreAllocatedKVCache:
                 self.v_scales.append(None)
                 continue
             cap = self.ring_caps[i] or max_seq_len
-            store_dim = head_dim // 2 if quantize == "int4" else head_dim
+            if quantize == "int4":
+                store_dim = head_dim // 2
+            elif self._kvq_bits:
+                store_dim = self._kvq_store_dim
+            else:
+                store_dim = head_dim
             k = torch.zeros(batch, nkvh, cap, store_dim, dtype=cache_dtype, device=device)
             v = torch.zeros(batch, nkvh, cap, store_dim, dtype=cache_dtype, device=device)
             self.k_caches.append(k)
@@ -114,8 +137,8 @@ class PreAllocatedKVCache:
                 self._k4_absmax.append(torch.zeros(
                     batch, nkvh, 1, head_dim, dtype=scale_dtype,
                     device=device))
-            elif quantize == "int8":
-                # Per-token scale: (B, n_kv, max_seq_len, 1)
+            elif quantize == "int8" or self._kvq_bits:
+                # Per-token scale/gain: (B, n_kv, max_seq_len, 1)
                 ks = torch.zeros(batch, nkvh, max_seq_len, 1, dtype=scale_dtype, device=device)
                 vs = torch.zeros(batch, nkvh, max_seq_len, 1, dtype=scale_dtype, device=device)
                 self.k_scales.append(ks)
@@ -203,6 +226,8 @@ class PreAllocatedKVCache:
             self.v_scales[layer_idx][:, :, pos:pos + T] = v_scale.to(torch.float16)
         elif self.quantize == "int4":
             self._append_int4(layer_idx, k_new, v_new, pos, T)
+        elif self._kvq_bits:
+            self._append_kvq(layer_idx, k_new, v_new, pos, T)
         else:
             self.k_caches[layer_idx][:, :, pos:pos + T] = k_new
             self.v_caches[layer_idx][:, :, pos:pos + T] = v_new
@@ -252,6 +277,19 @@ class PreAllocatedKVCache:
         self.v_caches[i][:, :, pos:pos + T] = self._pack4(v_q)
         self.v_scales[i][:, :, pos:pos + T] = v_scale.to(torch.float16)
 
+    def _append_kvq(self, i: int, k_new: torch.Tensor,
+                    v_new: torch.Tensor, pos: int, T: int):
+        """Store K/V as openset-style Lloyd-Max bit-packed rows."""
+        from forge.quant.kvq import quantize_rows
+        kq, kg, _, _, _ = quantize_rows(k_new, self._kvq_bits,
+                                        rotate=self._kvq_rotate)
+        vq, vg, _, _, _ = quantize_rows(v_new, self._kvq_bits,
+                                        rotate=self._kvq_rotate)
+        self.k_caches[i][:, :, pos:pos + T] = kq
+        self.v_caches[i][:, :, pos:pos + T] = vq
+        self.k_scales[i][:, :, pos:pos + T] = kg
+        self.v_scales[i][:, :, pos:pos + T] = vg
+
     def kv_slice(self, layer_idx: int, n: int):
         """First n entries dequantized — the read path for attention.
 
@@ -270,6 +308,16 @@ class PreAllocatedKVCache:
             k = (self._unpack4(k, hd).float() * ks).to(self._dtype)
             v = (self._unpack4(v, hd).float() *
                  self.v_scales[layer_idx][:, :, :n].float()).to(self._dtype)
+        elif self._kvq_bits:
+            from forge.quant.kvq import dequantize_rows
+            k = dequantize_rows(
+                k, self.k_scales[layer_idx][:, :, :n], self._kvq_bits,
+                self._kvq_padded_dim, self.head_dim, self._dtype,
+                rotated=self._kvq_rotate)
+            v = dequantize_rows(
+                v, self.v_scales[layer_idx][:, :, :n], self._kvq_bits,
+                self._kvq_padded_dim, self.head_dim, self._dtype,
+                rotated=self._kvq_rotate)
         return k, v
 
     def advance(self, n: int = 1):
@@ -366,6 +414,9 @@ class PreAllocatedKVCache:
                 total += self.v_scales[i].element_size() * self.v_scales[i].numel()
             elif self.quantize == "int4":
                 total += self._k4_absmax[i].element_size() * self._k4_absmax[i].numel()
+                total += self.v_scales[i].element_size() * self.v_scales[i].numel()
+            elif self._kvq_bits:
+                total += self.k_scales[i].element_size() * self.k_scales[i].numel()
                 total += self.v_scales[i].element_size() * self.v_scales[i].numel()
         return total / 1e6
 
