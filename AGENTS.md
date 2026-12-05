@@ -284,9 +284,13 @@ Canonical implementation notes live in `docs/OPENSET_LLM_PORT.md`.
 - `forge/engine/prefix_cache.py`: cost-aware chunked-prefix eviction,
   completed chunk-boundary reverse indexing, and opt-in sealed atomic disk
   resume (`use_disk_prefix_cache=True`, `FORGE_RESUME_DIR` override).
+- `forge/engine/batched_decoding.py`: partial X2 serial-prefill semantics via
+  `FORGE_X2_SERIAL_PREFILL=1` / `LLAMA_X2_SERIAL_PREFILL=1` for pure GQA
+  models. Static-graph prefill is bypassed; recurrent-state models fail
+  loudly; exact multistream kernel byte-equivalence is not claimed.
 - CPU AVX/PTQ1 kernels, fused low-bit attention, and exact OpenSet X2
-  multistream semantics are explicitly deferred — see the port notes before
-  duplicating analysis.
+  multistream kernel/state semantics are explicitly deferred — see the port
+  notes before duplicating analysis.
 
 ## Current Canonical Layout
 

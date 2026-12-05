@@ -180,15 +180,43 @@ This is intentionally opt-in: files are large sequential artifacts. They fit
 the D: SMR drive better than many small random writes, but disk resume still
 has a real serialization cost.
 
+### 7. X2 serial-prefill serving semantics (partial)
+
+File: `forge/engine/batched_decoding.py`
+
+`FORGE_X2_SERIAL_PREFILL=1` (or OpenSet-compatible
+`LLAMA_X2_SERIAL_PREFILL=1`) makes `BatchedDecoding` prefill every stream as
+an isolated batch-1 forward, then left-pack the resulting attention K/V into
+the shared batch cache. This ports the semantic part of OpenSet X2's serial
+prefill rule: a prompt does not observe a different prefill batch shape just
+because it is sharing a decode window.
+
+Scope and constraints:
+- pure `GroupedQueryAttention` models only;
+- conv/SSM/KDA/GDN2 recurrent-state models fail loudly in this mode because
+  batch-1 mutable recurrent state cannot yet be recombined into batch-N
+  state;
+- static-KV CUDA graph prefill is intentionally bypassed;
+- decode still uses Forge's normal batched PyTorch kernels. OpenSet's exact
+  multistream CPU kernel numerics and byte-for-byte equivalence claims are
+  not ported;
+- this is a semantic/isolation mode, not a throughput claim.
+
+A tiny pure-attention probe verified exact K/V row placement, zero padding,
+exact isolated prefill logits, and 3-token greedy equality with standalone
+`StandardDecoding` on both batch rows. That is a focused smoke probe, not a
+proof of bit equivalence across the full PyTorch kernel space.
+
 ## Deliberately not ported yet
 
 - AVX-512/AVX2 PTQ1 kernels: CPU-specific ggml implementation; ForgeAI's
   production path is CUDA/PyTorch and already has separate ternary/quant work.
 - Fused ggml attention kernel: needs a Triton/CUDA attention implementation,
   not a translation of CPU intrinsics.
-- X2 multistream serving: Forge already has `BatchedDecoding` and continuous
-  batching. OpenSet's exact serial-prefill/multi-stream byte-equivalence
-  policy needs a separate scheduler audit before changing that path.
+- X2 exact multistream kernels/state scheduling: serial-prefill semantics are
+  now partially ported for pure attention models, but OpenSet's AVX panel
+  kernels, recurrent-state serial recombination, and byte-for-byte batched
+  decode equivalence remain unported.
 - Fused low-bit attention kernel: the torch-native online-softmax reader is
   memory-oriented and opt-in. A Triton/CUDA implementation that unpacks KVQ
   in registers is still required before claiming end-to-end KV4/5/6 speed.

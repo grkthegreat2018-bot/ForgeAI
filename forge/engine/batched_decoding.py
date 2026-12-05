@@ -18,6 +18,84 @@ from forge.engine.decoding import DecodingStrategy
 from forge.model_loader import unpack_output_with_kv
 
 
+def _x2_serial_prefill_safe(model) -> bool:
+    """Whether isolated prompt prefills can be recombined losslessly.
+
+    Serial prefill is exact only for pure attention layers whose entire
+    decode state is the K/V tuple. Conv/SSM/KDA/GDN2 layers keep mutable
+    per-batch recurrent state inside the modules; batch-1 prefills cannot be
+    concatenated into batch-N state without a much larger scheduler/state
+    port, so those models must use the normal batched prefill.
+    """
+    from forge.model.layers import GroupedQueryAttention
+    blocks = getattr(model, 'blocks', None)
+    if not blocks:
+        return False
+    for block in blocks:
+        if not isinstance(getattr(block, 'attn', None), GroupedQueryAttention):
+            return False
+        if (getattr(block, '_is_conv', False)
+                or getattr(block, '_kda', None) is not None
+                or getattr(block, '_gdn2', None) is not None):
+            return False
+    return True
+
+
+def _serial_prefill_pure_attention(model, prompts, max_prompt_len: int):
+    """Run each prompt as a batch-1 prefill, then left-pack attention KV.
+
+    This is the portable part of OpenSet X2's serial-prefill serving policy:
+    every stream sees the same prefill batch shape it would see alone. Pad
+    slots remain zero and are masked by the decode attention mask. Only pure
+    K/V tuple state is supported; callers must use the safety predicate.
+    """
+    B = len(prompts)
+    per_past = []
+    logit_rows = []
+    with torch.inference_mode():
+        for prompt in prompts:
+            out = model(prompt, use_cache=True, logits_last_only=True)
+            lg, past = unpack_output_with_kv(out)
+            if past is None:
+                raise RuntimeError(
+                    "serial prefill requires use_cache=True to return past_kv")
+            per_past.append(list(past))
+            logit_rows.append(lg[:, -1:, :] if lg.dim() == 3 else lg)
+    n_layers = max(len(p) for p in per_past)
+    combined = []
+    for layer in range(n_layers):
+        entries = [(p[layer] if layer < len(p) else None) for p in per_past]
+        if all(e is None for e in entries):
+            combined.append(None)
+            continue
+        if not all(isinstance(e, (tuple, list)) and len(e) == 2
+                   for e in entries):
+            raise RuntimeError(
+                "serial prefill only supports pure (K,V) attention cache "
+                "entries; recurrent/dict cache state is not portable")
+        k0, v0 = entries[0]
+        if k0.dim() != 4 or v0.dim() != 4 or k0.shape != v0.shape:
+            raise RuntimeError(
+                "serial prefill expects [B,H,T,D] K/V cache entries")
+        _, h, _, d = k0.shape
+        ks = k0.new_zeros(B, h, max_prompt_len, d)
+        vs = v0.new_zeros(B, h, max_prompt_len, d)
+        for row, (entry, prompt) in enumerate(zip(entries, prompts)):
+            k, v = entry
+            if k.shape[1] != h or k.shape[3] != d or v.shape != k.shape:
+                raise RuntimeError(
+                    "serial prefill cannot combine layers with heterogeneous "
+                    "K/V head shapes")
+            L = prompt.shape[1]
+            if k.shape[2] != L or L > max_prompt_len:
+                raise RuntimeError(
+                    "serial prefill cache length does not match prompt length")
+            ks[row, :, max_prompt_len - L:max_prompt_len].copy_(k[0])
+            vs[row, :, max_prompt_len - L:max_prompt_len].copy_(v[0])
+        combined.append((ks, vs))
+    return torch.cat(logit_rows, dim=0), combined
+
+
 class BatchedDecoding(DecodingStrategy):
     """Decode multiple prompts in a single batched forward pass.
 
@@ -119,9 +197,17 @@ class BatchedDecoding(DecodingStrategy):
         # fallback when a WIDE_CAP cache won't fit.
         SLOT_CAP = 32
         WIDE_CAP = 64
+        serial_prefill = any(
+            os.environ.get(name, "0").lower() in ("1", "true", "yes", "on")
+            for name in ("FORGE_X2_SERIAL_PREFILL", "LLAMA_X2_SERIAL_PREFILL"))
         slotted = False
         bstate = None
         ensure = getattr(model, '_ensure_static_batch', None)
+        if serial_prefill:
+            # Static prefill is inherently one batched left-padded pass. The
+            # X2 mode deliberately chooses isolated-prefill semantics over
+            # graph capture, so keep the eager functional decode loop here.
+            ensure = None
         slot_n = N
         if N > SLOT_CAP and ensure is not None:
             cands = ([N] if N <= WIDE_CAP else [WIDE_CAP, SLOT_CAP])
@@ -324,11 +410,25 @@ class BatchedDecoding(DecodingStrategy):
                         break
                     _w //= 2
         else:
-            # Prefill
-            with torch.inference_mode():
-                out = model(padded_ids, attention_mask=attn_mask,
-                            use_cache=True, logits_last_only=True)
-                logits, past_kv = unpack_output_with_kv(out)
+            # Prefill. X2 serial mode runs every stream alone first and
+            # left-packs the resulting attention KV. This preserves the
+            # batch-1 prefill semantics that OpenSet's serial-prefill mode
+            # relies on; recurrent-state models are rejected because their
+            # batch-sized mutable state cannot be recombined this way.
+            if serial_prefill:
+                if not _x2_serial_prefill_safe(model):
+                    raise RuntimeError(
+                        "FORGE_X2_SERIAL_PREFILL requires a pure "
+                        "GroupedQueryAttention model; conv/SSM/KDA/GDN2 "
+                        "recurrent state cannot yet be recombined from "
+                        "batch-1 serial prefills")
+                logits, past_kv = _serial_prefill_pure_attention(
+                    model, prompts[:B], max_prompt_len)
+            else:
+                with torch.inference_mode():
+                    out = model(padded_ids, attention_mask=attn_mask,
+                                use_cache=True, logits_last_only=True)
+                    logits, past_kv = unpack_output_with_kv(out)
 
             # Decode-time mask: grows by one (all-ones) column per step so
             # pad positions in the cached KV stay masked. Without this,
