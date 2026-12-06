@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import torch
 
-try:  # fla==0.4.2 — see module docstring for the pin rationale
+try:  # fla==0.5.2 — see module docstring for the pin rationale
     from fla.ops.generalized_delta_rule import chunk_dplr_delta_rule
     from fla.ops.kda import chunk_kda
     _HAS_FLA = True
