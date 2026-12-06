@@ -4582,3 +4582,23 @@ Research surface now ~fully mapped; recommend pivoting to implementation.
 - Editor-vs-target: infinite_loop._editor_probe - frozen 4-seed probe, greedy parse-validity via canonical _parse_proposal on _EditorParseStub (no curriculum state pollution). editor_score/editor_trajectory in status.json next to capability. Seeds frozen forever.
 - Tests: test_code_evolve 73/73, capability_probe 9/9, full loop-adjacent batch 199/199.
 - GOTCHA: PowerShell Get-Content/Set-Content mangles UTF8 test files (PS5.1 ANSI default) - corrupted test_code_evolve.py mid-session, restored via git checkout; use edit tool for non-ASCII files.
+
+## 2026-12-06 — KV2 port landed; Ark key scoped (next)
+
+**DONE (committed):** KV2 port — forge/engine/kv/kv2_kv.py, registry 'kvsquared', 11/11 tests.
+Stage-2 reconstruction needs an engine replay hook: replay(selected_positions) must re-run
+those positions through the model WITH attention capture, returning per-layer [B,H,S,L] attn.
+Integration point: wherever prefill finalizes in forge_engine.py — compress once, then serve.
+After wiring: benchmark vs snapkv on a needle test at 2-10% budgets (paper: +40pp at 2%).
+
+**NEXT — Ark key (digest #2, arXiv:2612.06276):** per-token router: softmax-attention OR
+recurrent (GDN2) branch, ~90% KV memory savings at transformer-parity. Both endpoints exist:
+attention keys + gdn2_key.py. Port-first per directive A:
+1. forge/keys/attention/ark_key.py — ArkKey(lossless): zero-init router bias toward attention
+   (sigmoid(+large) => attention branch => bit-exact vs plain attention at load).
+2. Router: per-token scalar gate g_t = sigmoid(w . h_t + b); attention out * g + recurrent out * (1-g).
+   Recurrent branch = reuse gdn2_key state machinery (fixed-size state, no KV growth).
+3. Bit-exact load test vs attention-only checkpoint, then recall probe vs gdn2-only.
+4. Memory math: KV cost only for attention-routed tokens — measure routing entropy at init.
+
+**Then:** #3 SelfWrite probe, #4 CARAT allocator (grpo_trainer), #5 HeadStart drafting.

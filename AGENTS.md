@@ -2189,12 +2189,12 @@ D:\windsurf\ForgeAI\venv\Scripts\python.exe D:\windsurf\ForgeAI\scripts\bench_lo
   `results/external_eval_v2.json`; `--compare` gates regressions.
 - **A2 dormant-zoo honesty** (`forge/engine/kv_backend.py`): only
   beacon/anchor/metakv/flux are decode-live (`compact_past_kv` seam);
-  every other KV strategy is a bookkeeping object whose `info()`
+  every other KV strategy (incl. `kvsquared`, the KV2 selective-reconstruction port in kv/kv2_kv.py — stage-2 replay hook pending engine wiring) is a bookkeeping object whose `info()`
   reports `decode_live: False`. `CudaGraphRunner` dead path removed;
   `use_spec_attn` flag deleted from all six plumbing sites.
 - **A4 fla kernels** (`forge/keys/attention/fla_delta.py`): KDA +
   GDN2 use fla 0.4.2 chunked delta kernels on CUDA with eager
-  fallback (pin fla==0.4.2 — 0.6.0 needs triton `gluon`, absent in
+  fallback (fla==0.5.2 since 2026-12-05 — triton 3.6 ships gluon; 0.6.x blocked on transformers>=5, not gluon — 0.6.0 needs triton `gluon`, absent in
   triton-windows 3.4).
 - **A9 observability** (`forge/training/training_utils.py`):
   `write_status_json` fans scalars out to wandb (`FORGE_WANDB=1`) and
