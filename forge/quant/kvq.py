@@ -231,10 +231,14 @@ def kvq_attention_decode(q: torch.Tensor, k_packed: torch.Tensor,
     if (q.is_cuda
             and os.environ.get("FORGE_KVQ_TRITON", "1").lower()
             not in ("0", "false", "no", "off")):
-        from forge.quant.kvq_triton import kvq_attention_decode_triton
-        return kvq_attention_decode_triton(
-            q, k_packed, k_gains, v_packed, v_gains, bits, padded_dim,
-            head_dim, rotated, v_center=v_center)
+        from forge.quant.kvq_triton import (
+            kvq_attention_decode_triton, triton_available)
+        if triton_available():
+            return kvq_attention_decode_triton(
+                q, k_packed, k_gains, v_packed, v_gains, bits, padded_dim,
+                head_dim, rotated, v_center=v_center)
+        # No triton on a CUDA build: fall through to the torch path rather
+        # than letting the triton wrapper raise and kill decode.
 
     # Hadamard rotation is orthonormal and self-inverse.  Rotate the tiny
     # query once, attend in rotated space, then inverse-rotate only the

@@ -137,3 +137,27 @@ def test_kvq_triton_direct_matches_torch_reader(monkeypatch):
     got = c.kvq_attention_decode(0, q, 95)
     assert torch.isfinite(got).all()
     assert (got - ref).abs().max().item() < 5e-6
+
+
+def test_kvq_triton_unavailable_falls_back_to_torch(monkeypatch):
+    """CUDA build without triton must degrade to the torch reader, not raise."""
+    if not torch.cuda.is_available():
+        return
+    import forge.quant.kvq_triton as kvt
+    monkeypatch.setattr(kvt, "triton_available", lambda: False)
+    torch.manual_seed(6)
+    hd = 32
+    c = PreAllocatedKVCache(
+        1, 1, 2, 64, hd, torch.float32, torch.device("cuda"),
+        quantize="kv4")
+    k = torch.randn(1, 2, 20, hd, device="cuda")
+    v = torch.randn(1, 2, 20, hd, device="cuda")
+    c.append(0, k, v)
+    c.advance(20)
+    q = torch.randn(1, 2, 1, hd, device="cuda")
+    monkeypatch.setenv("FORGE_KVQ_TRITON", "1")
+    got = c.kvq_attention_decode(0, q, 20)
+    monkeypatch.setenv("FORGE_KVQ_TRITON", "0")
+    ref = c.kvq_attention_decode(0, q, 20)
+    assert torch.isfinite(got).all()
+    assert (got - ref).abs().max().item() < 1e-6
