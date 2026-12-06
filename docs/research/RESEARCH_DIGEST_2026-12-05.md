@@ -30,7 +30,7 @@ LongBench average at 2–10% budgets; lower compression-stage runtime AND peak
 memory than full-context reconstruction. Distinct from all 32 existing
 strategies (it's selective-reconstruction, not scoring-once).
 → **Action:** port-first per directive A — `XxxKey`-style lossless path +
-bit-exact load test before any training. Candidate for `forge/engine/kv/`.
+bit-exact load test before any training. Candidate for `forge/engine/kv/`. **IMPLEMENTED 2026-12-06** — orge/engine/kv/kv2_kv.py + registry kvsquared + tests/unit/test_kv2_kv.py (11/11).
 
 ### 2. LoopRes — make loops work on PRETRAINED weights (hyperloop upgrade)
 arXiv:2611.31094 · pairs with #3

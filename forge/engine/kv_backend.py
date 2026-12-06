@@ -457,6 +457,9 @@ def _build_kv_cache_impl(strategy: str = "standard",
     if strategy == "xquant":
         from forge.engine.kv.xquant_kv import XQuantKVCache
         return XQuantKVCache(**kwargs)
+    if strategy == "kvsquared":
+        from forge.engine.kv.kv2_kv import KVSquaredKVCache
+        return KVSquaredKVCache(**kwargs)
     if strategy == "cpu_offload":
         from forge.engine.kv.cpu_kv_offload import CPUKVCache
         return CPUKVCache(**kwargs)
