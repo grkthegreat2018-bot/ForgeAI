@@ -4489,3 +4489,89 @@ Implemented immediately in this session:
 Known follow-up discovered: `use_suffix_spec` still looks half-wired as a feature flag; real zero-VRAM speculative suffix generation is the separate `decoding="suffix_draft"` path using `SuffixMemory` + `SuffixDraftModel`. Do not conflate the two. Next refactor should either route/compose the flag honestly or remove/rename the dead object.
 Triton KVQ follow-up: implemented `forge/quant/kvq_triton.py` as an experimental CUDA packed-row attention reader. It decodes Lloyd-Max codes inside the attention loop using explicit packed/gain strides (no dense K/V materialization and no contiguous copy), supports kv4/5/6, batch/GQA, non-power-of-two head dims, rotation, and value-center restoration. Correctness vs torch reader <= about 2e-7 on probes. Synthetic RTX 5070 microbenchmark, batch1/head_dim64/kv4: at 1k tokens dense dequant+SDPA 2.33 ms, torch online reader 8.48 ms, Triton 0.47 ms; at 4k dense 2.38 ms, torch 33.36 ms, Triton 0.52 ms. This is not an end-to-end serving claim, but it is the first real kernel-level evidence that direct KVQ can beat dense dequantization on this box. Default when `FORGE_KVQ_DIRECT_ATTN=1` on CUDA; `FORGE_KVQ_TRITON=0` selects the portable torch reader.
 Suffix composition follow-up: `NGramSpeculativeDecoding(use_suffix=True)` now maintains a request-local incremental suffix trie, feeds only committed tokens, and chooses the longer of suffix vs plain ngram drafts. `use_suffix_spec` enables that composition when the active decoding strategy is `ngram_speculative`; the object-level sidecar path remains separate from `decoding="suffix_draft"`.
+
+## 2026-12-05 — unlimited research sweep (48 findings, full digest in docs/research/RESEARCH_DIGEST_2026-12-05.md)
+
+Method: all 14 research subagents failed again ("no API providers"); did the sweep manually — targeted web searches + full read of the Dec-4 arXiv cs.CL daily listing (71 new + 44 cross-list + 69 replacements, abstracts extracted).
+
+Highest-leverage NEW findings (not in prior scans):
+- KV² self-refining KV cache (arXiv:2610.03198, code on github): two-stage query-agnostic compression, +40pp @2% budget RULER-16K — prime KV-zoo port candidate.
+- LoopRes (arXiv:2611.31094): retrofit loops into PRETRAINED LLMs via cross-loop attention residuals + loop-aware keys + window W; +29.1% over SFT @2x compute on Qwen3-1.7B, >2x prior SOTA; scales to 30B. THE missing piece for hyperloop_key. Pairs with DLA (arXiv:2612.02990, -15-24% looped-KV memory) and Final-Loop Mixtures (2612.04683).
+- SENTINEL (arXiv:2606.12908): per-task outcome tracking + weakness-targeted task evolution beats GRPO on tau-Knowledge/tau2-Bench (25->60.8%); direct upgrade for infinite_curriculum.py.
+- NoteTaker (arXiv:2612.06319): learn the memory-WRITE policy — RL credits each notebook update only by subsequent-task rewards; +20.2 held-out success; THE FluxLM/LiveT memory recipe.
+- I2S (arXiv:2612.05100): big-model interventions crystallize into reusable skills; skills accumulate -> escalation rate falls. For distill-client cascade.
+- Drift Monitor (arXiv:2612.06122): 3.35B drift scorer gates advisor calls (AUROC 0.96, 29%/2% of review cost); Drift->advisor cascade pattern.
+- Spec-decode trio: Budget-Decides-Drafter (2612.04869, calibrate drafter sharpness per budget; GREEDY spec decode can be SLOWER than AR at temp>0 — verify MTPSelfSpecDecoding temp!), CurveK (2612.05252, throughput-curve draft length — the spec_adapt batch-cap upgrade), Bi-SSD (2612.05672, verifier-aligned draft subnets, training-free).
+- DStreamer (2612.04814): diffusion drafter reusing target KV, no separate draft KV, RLVR-safe (1.93-2.15x e2e) — the shape if DIFFUSIONBLOCKS revives. FLUNG 8B (2612.06003, BFL) = first real language-flow-model recipe.
+- Eval cautions that change conclusions: weight-edit gains need config-controlled baseline (82% recoverable via thinking mode alone, 2612.05890); evolutionary search ~= greedy at EQUAL token cost (2612.04951 — add greedy controls to code_evolve); same-family judge panels correlate 2-4x (2612.05742); single-author test sets flatter (2612.05991); verifier-only RL intensifies reward hacking, need anti-cheat judge/rubric (TMin 2612.04874); RLVR wins != trace reliability (2612.06002).
+- Harness findings: TagOut runtime tool-allowlist (2612.04470, patch for agent_tools); Perdura runtime-keeps-state (2612.05288); ShellBench harness variance ~= model variance among frontier models (2611.32946); Don't-Over-Engineer minimal-change prompt -40% OES -42% tokens (2612.04613).
+- Memory: Mem-inf evolving embeddings beat Mem0/Zep (2612.05129); E2Mem semantic-boundary segments 2.7x compression (2612.05645); EchoMem delivery gap 52.4% vs 98.1% retention — measure deliver+utilize not just store (2612.05380).
+- Verify-repair: SparseCheck interval verification O(k log T/k) (2612.05417); SemCDCL nogood backjumping (2612.05374); CAIR claim-DAG budget routing (2612.05356).
+- Post-training: TLRS-DPO token-level risk (2611.11232); SeDo step-dropout implicit reasoning (2612.01625); BISCUIT rubric co-evolution for non-verifiable tasks (2612.05418); TRIP reasoning-RL CPT 1.94-3x data efficiency (2612.05253); OPSD recentering = free inference fix for distillation degradation (2612.04920).
+- Arch validation: Chorus N-gram honest result — tables ~= backbone match plain model only 1.16-1.34x, each param <=1/3 backbone (2611.34725); Engram host-prefetchable ngram memory (2601.07372); Qwen PLE single early table, scattering = no gain; Olmicro 1707 GDN+attn checkpoints (Ai2); KLM 1.6-Chat 99M beats 2.3-17x larger on IFEval.
+- Ecosystem: llama.cpp b13023 (DFlash2 draft head, GDN hexagon opts); SGLang Paged Experts (GPU+host expert table, CUDA-graph-safe — V14 MoE offload pattern); flashinfer-windows v0.7.3 sm_120 wheels; vllm-windows-build v14; triton-windows v3.9.
+
+Suggested first experiments (in digest): KV2 port > SENTINEL curriculum tracking > LoopRes finetune probe.
+
+## 2026-12-05 — research sweep PART 2 (same digest file, "PART 2" section appended)
+
+Second pass into uncovered domains. Headline deltas vs part 1:
+- ARCH: forge gdn2_key VERIFIED paper-exact GDN-2 (decoupled erase/write, KDA collapse, fla DPLR Triton) — already current. Frontier moved to PRECONDITIONED recurrences: PGDN/PKDA (arXiv:2604.21100 ICML26, merged into fla v0.6.x as Triton ops, FLACache A_state) vs OSDN (2605.13473, hypergradient preconditioner = per-feature write-key scaling, +32% JRT recall @340M). fla v0.6.1 (Dec-3) also ships GKA per-token ridge, CAT, YOCO, dynamic short conv, GSA2, MoBA. NAMOH (2609.38832) = MoE-style head routing for sparse attention.
+- SPEC: DFlash block-diffusion drafter = 4.65-6.09x vs EAGLE-3 1.57-2.27x on Qwen3; Speculators v0.5.0 public training recipe (anchor sampling + position-decay loss); DFlash2/Domino/JetSpec variants; in llama.cpp+SGLang+vLLM. FastMTP (Speculators 0.6.0) = fine-tune native MTP head for recursive drafting — direct upgrade for Forge MTP heads. Field data: workload-dependent winners (MTP=prose, DFlash2=code, ngram=MoE prose) -> add drafter ROUTING not single choice.
+- RSI frontier = WEIGHTS: SelfWrite (2611.29513) model writes own low-rank edits w/ white-box primitives, no gradients, hidden-gate graded, self-perpetuating; 2611.21885 27B self-rewrites weights +6.6pts unseen, repairs damaged copy >80%, emerges only at scale. DGM details: archive+score/children parent selection, SWE-bench 20->50%, self-discovered tool improvements, faked-log hazard. Vesper (2605.15221): fewer-deeper > many-shallow at fixed tokens; more capable models -> MORE eval hacks.
+- RL: GSPO +13.3% over GRPO on AGENTIC tasks (ARLArena 2602.21534); CISPO/SAPO collapse for agents though SAPO ok for math. OPD needs compatible thinking + teacher with NEW capability; cold-start + prompt selection recover; concise-prefix -57-59% tokens +9-16pts.
+- MoE offload: Ostinato (2611.11533) static cross-layer GPU expert pool + resident/cold CPU routes, ZERO weight copies on short tool turns, CUDA-graph decode — THE 12GB MoE pattern; DALI workload-aware; SMOE 8.68x prefill; KTransformers v0.7.2 native MXFP4-expert LoRA SFT.
+- QUANT sm_120: NVFP4 JIT-compiles sm_120 cutlass (ninja+CUDA_HOME yak-shave) and is SLOWER than AWQ int4 at all batch sizes on 5090 (100v150 b1); kernel fallback caveat (Marlin in trench coat) — record kernel logs. AWQ/W4A16 = production 4-bit until FP4 kernels mature.
+- MEMORY: MIRIX-2.0 (2611.12068) typed agents + provenance hypergraph + out-of-band AutoDream consolidation, 91.4% LoCoMo; MemOS unifies KV+param memory (closest to FluxLM substrate idea).
+- EVAL: lm-eval-harness v0.4.13 fixed few-shot leakage + regex prefix-shadowing + stderr bugs — audit Forge evals for same classes.
+- RELEASES: Qwen4-35B-A3B (Dec-4, first open Qwen4, ~56B/3.8B MoE, 1M ctx, Apache-2.0, day-0 everywhere — arch reference); Flint v1.1 (39.8B/2.5B coding MoE, TB2.1 64.5%, SWE-bench V 76.6%); SubQ Savant 1.4 (4M ctx sparse attn); MiniMax-M4; Step 5; Solar Mini 4.5; MiniCPM5-15B-A2.5B; LFM2.5-350M (28T+RL recipe); Nemotron Bolt E2B (OPD->2GB).
+- Updated first-3: KV2 port > PGDN/OSDN recall probe (fla ships ops already) > SelfWrite-style self-edit probe (Forge has all primitives).
+
+## 2026-12-05 — research sweep PART 3 (same digest file, "PART 3" section appended)
+
+Third pass: Dec-3/4 cs.LG listing (1743 entries scanned, ~50 relevant titles) + remaining domains.
+
+Headline NEW findings:
+- ARK (arXiv:2612.06276, NVIDIA+Albert Gu, code github.com/goombalab/ark): per-token learned router sends each token to EITHER softmax KV cache OR fixed-size recurrent state, per layer per KV group; both memories read by every query. 400M-2B competitive w/ Transformer+hybrids at ~90% less memory than Transformer; 2B @64K = 1.8x GLA hybrid, 3.8x FA4. NEW #2 experiment: ark_key = existing attention + GDN2/KDA recurrent + learned router; both endpoints already in key zoo.
+- HeadStart (2612.06227): probe on verifier intermediate reps predicts first-rejection+correction; drafter prepares outcome-conditioned continuations in one packed pass; +54pp DFlash / +44pp DSpark AR-normalized speedup, output-identical under greedy.
+- CARAT (2612.05757): GRPO rollout allocation priced in TOKENS not rollouts (fail traces 2-3x longer); C(n,k)=k(n-k)/n contrast + Beta-Binomial decomposition + U(C)=C/(C+tau) + dual-head length predictor + water-filling; +5.0-6.1 over GRPO, 2.4-3x faster to same accuracy. Direct grpo_trainer upgrade.
+- Process supervision: Qwen2.5-0.5B GRPO process-only 63.73 vs outcome-only 53.75 (~10pt, small models need it); ScalePRM EMNLP26 (scale verification compute = synthetic step labels, beats GT-trained); VPRM rule-based verifiers +20% F1 where rules exist; PRPO warns PRM-alone collapses.
+- LongMemOS (2612.04831, Dec-3): ZERO-LLM-write deterministic memory OS (append-only+SHA256+graph index+deferred consolidation): 95.4 LongMemEval-S, 92.4 M, 92.86 LoCoMo — write path needs no LLM.
+- "Where Self-Evolving Memory Systems Lose Their Gains" (2611.39847): eval noise kills single-eval acceptance (>=half of accepted gains within noise), edits break untargeted questions, repairs don't accumulate; fix = re-evaluate each revision + question-level repair/regression tracking (+3-5pts). HARD requirement for Forge evolve gates.
+- Continual learning: MoRAM rank-1 LoRA = self-activating key-value memory experts; CRMA Sinkhorn-bounded mixing (drift +42.96->-0.17%); Brainstacks frozen MoE-LoRA stacks + null-space proj + meta-router.
+- Kernels: vLLM prioritizes FLASHINFER on sm_120 (FA4 cubins fail PTX; FA4 opt-in only); FA4 sm_120 PR #2634 validated on DGX Spark 82-84% roofline. Serving eval: 78% of vLLM-vs-SGLang TTFT gap was chunked-prefill config not cache.
+- SGLang Unified Radix Cache = reference for hybrid prefix caching (FULL=whole path, SWA=window, MAMBA=state checkpoint per node; ~98% multi-turn hit w/ L3 tier).
+- dLLM: d3LLM ICML26 pseudo-trajectory distillation (teacher unmask order = training signal, +18% TPF; entropy multi-block decode; KV refresh) ~5x over AR; LLaDA2.1 T2T+M2T threshold modes + first dLLM RL; iLLaDA 8B bidirectional 12T tokens beats Qwen2.5-7B on 4 benches; AUP metric.
+- DEBUNKED: budget forcing Wait-extension ~+0.67pts = noise (2612.02436, 410k gens); scaling curve is truncation curve; identical greedy flips 3-7% grades. Model merging helps only in stable-LR phase (diversity dies in decay). Mamba-3 ICLR26 = trapezoidal discretization + complex state + MIMO B/C — audit forge mamba3 key vs this.
+
+Top-3 experiments now: KV2 port > Ark router key > SelfWrite self-edit probe. RLVR: CARAT allocator. Spec: HeadStart probe. Memory/eval: deterministic store + repeated-eval acceptance.
+
+## 2026-12-05 — research sweep PART 4 (final pass: vendor releases + cs.CL/new + benchmarks)
+
+- "Lead into Gold" (arXiv:2612.04365): 5-10% symbolic deduction-data swap (NO teacher, program-generated) -> +14 ProofWriter, +6 FOLIO, +7 BBH-multistep, +7 GPQA-D on Qwen2.5-7B; holds 3B-32B x3 families; ALSO removes answer-label bias from instruction corpus. Direct sft_train/infinite_curriculum data upgrade, ~zero cost.
+- vLLM 0.34.0 (Nov-18): Runner V1 deleted, extensible KV cache default (drop gpu_memory_utilization), block size 64, torchao quant deprecated (->fp8/mxfp4/nvfp4_weight_only), tiered KV offload CPU+disk, Blackwell speedups. 0.35.0rc1 Dec-4.
+- SGLang v1.0.0 (Dec-4, 1835 PRs): strict config rejection, sgl-router 0.1.0, Rust frontend ~full API, +59% DS-V4.1-Flash PD throughput, +49% TTFT long-prefix, DS-V4-Flash on ONE 16GB GPU via Paged Experts — Ostinato-style split now shipping.
+- PyTorch 2.11: FlexAttention FA4 backend Hopper/Blackwell (1.2-3.2x Triton). Triton 3.9.0: empty-MX layouts.
+- Kimi K3 (2607.24653): 3xKDA+1xGated-MLA per block; AttnRes = selective cross-block retrieval (depth-axis info flow — hyperloop/gated_residual upgrade candidate); Stable LatentMoE = 16/896 channel experts; Per-Head Muon; 2.5x K2 scaling eff.
+- DeepSeek-V4 (2606.19348): CSA (4tok->1KV + DSA top-k) + HCA (128tok->1KV dense+window) interleaved = KV-zoo benchmark ratios; mHC + Muon.
+- Benchmarks saturating: SWE-bench Verified 96% (Vals stopped scoring Sept), TB4.1 65.8%, Aider frozen since Sept-25, MirrorCode 98%. Still discriminating: WeirdML v3 43%, SciCode 68%, FrontierSWE 69.9%, SWE-bench Pro 59-80%.
+- "Waiting for Gödel" (2612.06167): evolved editors NOT reliably better editors even when selected for it; prompt change erases claimed advantage -> measure EDITOR vs TARGET separately in RSI rounds.
+
+FINAL consolidated top-10 in digest: KV2 port > Ark router > SelfWrite probe > CARAT allocator > HeadStart drafting > symbolic data mix > process-supervision granularity > repeated-eval gates > hybrid radix cache > d3LLM distillation.
+Research surface now ~fully mapped; recommend pivoting to implementation.
+
+## 2026-12-05 - research sweep PART 5 (digest appended, ~135 findings total)
+- cs.LG/new (368 entries) + GitHub trending + MCP spec + MoE theory + checkpoint/bench infra.
+- Keepers: CHALICE (2612.04850) deployable-config FP4 PTQ; EvoReasoner (2612.04990) CLS-geometry expert cascade for recursive reasoning (-55% steps); MoE trio - routers freeze after 1 step under SP (NeurIPS26), phi-balancing ICML26, aux load-balancing collapses router geometry ~3x (2605.12476); MCP 2026-07-28 fully stateless spec; Agent Amendments (2612.04609) - ALE pipeline flaws lifted scores +8.4pts; FT-vs-prompting crossover ~50 labeled samples (2612.05231); weights.zip -44% ckpt bytes.
+- Strata trending repo (Niko1221) - CHECK vs forge/model/strata/ relation.
+- VERDICT: discovery surface ~95% mapped. Further sweeps = re-treading. Pivot to ForgeAI self-critique/issue hunt.
+
+## 2026-12-05 - ForgeAI self-critique scan (post-sweep pivot)
+- FIXED: forge/quant/kvq.py - triton dispatch raised RuntimeError on CUDA-without-triton instead of falling back to torch reader. Now gates on triton_available(); regression test test_kvq_triton_unavailable_falls_back_to_torch (10/10 pass).
+- VERIFIED CORRECT: kvq_triton kernel == torch reader, max diff ~4e-6 across bits 4/5/6 x rotated x v_center (manual GPU sweep). Bit-pack order, sign/mag split, FWHT orthonormal self-inverse, frozen pos==0 KVQ centers all check out.
+- STRUCTURAL: only ~4/32 KV strategies decode-live (beacon/anchor/metakv/flux per A2 audit); '32 KV strategies' headline oversells. ~927 broad excepts / ~80 bare except:pass concentrated in code_evolve(42), infinite_curriculum(19), eval_pool(10) - mostly defensible probe-fallbacks but ZERO logging = invisible failures in RSI core. God-files: infinite_loop 238KB, learnmixin 237KB, code_evolve 224KB, infinite_curriculum 180KB.
+- STALE PIN CANDIDATE: fla==0.4.2 pinned for triton-gluon; fla 0.6.1 (Dec-3) + triton-windows 3.9 exist - cheap re-check whether pin can move.
+- Serial-prefill (e02f45c) verified: right-aligned KV pack + bool attn_mask + growing ones-col is consistent; decode positions continue from scalar max_prompt_len (same caveat as normal batched path, not a new bug).
+- torch.load weights_only=False sites = documented residuals; r20_memory_optimizers TypeError-fallback ~dead code (weights_only kwarg since torch 1.13).
+- 49 FORGE_* env vars; 1 star-import; hardcoded paths ~0 - hygiene good.
+- NEXT: repeated-eval gates + editor-vs-target metrics for evolve loops (digest top-10 #8); fla pin re-check; consider logging on bare except:pass in evolve paths.
