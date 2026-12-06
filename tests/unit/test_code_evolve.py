@@ -409,7 +409,7 @@ def test_no_regression_ratchet(target_file, tmp_path):
 
     # First-eval gate passes (-0.015 > -0.02), but the verified mean
     # lands BELOW the recorded best — a regression wearing a win.
-    ce._verified = lambda code, cs, wd: (
+    ce._verified = lambda code, cs, wd, first_metrics=None: (
         True,
         {"challenger_mean": -0.03, "incumbent_mean": -0.05, "reps": 3, "margin": 0.001, "delta": 0.02, "z": 2.0},
     )
@@ -420,7 +420,7 @@ def test_no_regression_ratchet(target_file, tmp_path):
 
     # A challenger whose verified mean really does beat the recorded
     # best still promotes.
-    ce._verified = lambda code, cs, wd: (
+    ce._verified = lambda code, cs, wd, first_metrics=None: (
         True,
         {"challenger_mean": -0.01, "incumbent_mean": -0.05, "reps": 3, "margin": 0.001, "delta": 0.04, "z": 3.0},
     )
@@ -1861,3 +1861,38 @@ def test_rsi_finetune_always_passes_resolved_base(monkeypatch, tmp_path):
     assert rsi._finetune(args, "sft.jsonl", 3) is True
     cmd = calls[-1]
     assert cmd[cmd.index("--base") + 1] == "resolved:explicit-model"
+
+
+def test_metric_polarity_heuristic():
+    from forge.evolution.code_evolve import metric_polarity
+    assert metric_polarity("ms_per_call") == -1
+    assert metric_polarity("latency_p50") == -1
+    assert metric_polarity("memory_mb") == -1
+    assert metric_polarity("accuracy") == 1
+    assert metric_polarity("pass_rate") == 1
+
+
+def test_metric_deltas_flags_regressions_and_repairs():
+    from forge.evolution.code_evolve import metric_deltas
+    c = [{"ms_per_call": 0.8, "accuracy": 0.95, "memory_mb": 110.0},
+         {"ms_per_call": 0.82, "accuracy": 0.94, "memory_mb": 111.0}]
+    i = [{"ms_per_call": 1.0, "accuracy": 0.90, "memory_mb": 100.0},
+         {"ms_per_call": 1.02, "accuracy": 0.89, "memory_mb": 100.0}]
+    out = metric_deltas(c, i)
+    # faster + more accurate = repairs; +10% memory = regression
+    assert "ms_per_call" in out["repairs"]
+    assert "accuracy" in out["repairs"]
+    assert "memory_mb" in out["regressions"]
+    row = out["keys"]["ms_per_call"]
+    assert row["incumbent"] == pytest.approx(1.01, abs=0.01)
+    assert row["polarity"] == -1
+
+
+def test_metric_deltas_ignores_small_moves_and_missing_keys():
+    from forge.evolution.code_evolve import metric_deltas
+    c = [{"accuracy": 0.901, "extra": 5.0}]
+    i = [{"accuracy": 0.900}]
+    out = metric_deltas(c, i)
+    assert out["regressions"] == []
+    assert out["repairs"] == []
+    assert "extra" not in out["keys"]  # not shared - skipped

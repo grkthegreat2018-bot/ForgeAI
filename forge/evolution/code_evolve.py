@@ -2163,6 +2163,76 @@ def _norm_hash(code: str) -> str:
     return hashlib.sha1(slim.encode()).hexdigest()[:16]
 
 
+# ── promotion metric audit ────────────────────────────────────────────
+
+_LOWER_SUBSTR = ("time", "latenc", "memory", "bytes", "vram", "cost",
+                 "error", "loss", "ppl", "perplex")
+_LOWER_TOKENS = {"ms", "sec", "mem", "mb", "gb", "err", "ram"}
+
+
+def metric_polarity(key: str) -> int:
+    """Heuristic metric polarity: -1 lower-is-better, +1 higher-is-better.
+
+    Bench harnesses do not declare polarity, so this is key-name based —
+    substring match for unambiguous words, token match for short ones
+    (``ms_per_call`` -> ms but ``forms`` must not match).  Treat the
+    classification as advisory, not ground truth."""
+    kl = key.lower()
+    if any(s in kl for s in _LOWER_SUBSTR):
+        return -1
+    toks = set(re.split(r"[^a-z]+", kl))
+    return -1 if toks & _LOWER_TOKENS else 1
+
+
+def metric_deltas(c_mets: list[dict], i_mets: list[dict],
+                  rel_eps: float = 0.05) -> dict:
+    """Per-key repair/regression audit between challenger and incumbent
+    metric dicts (the replicated verify evals).
+
+    For every shared numeric key, compare medians per side; a key is
+    flagged when the polarity-signed relative move exceeds ``rel_eps``
+    of the incumbent magnitude.  Returns::
+
+        {"keys": {key: {"incumbent": float, "challenger": float,
+                        "delta": float, "rel": float, "polarity": int}},
+         "regressions": [keys worse beyond rel_eps],
+         "repairs": [keys better beyond rel_eps]}
+    """
+    keys: dict[str, dict] = {}
+    ckeys = set.intersection(*(set(m) for m in c_mets)) if c_mets else set()
+    for key in sorted(ckeys):
+        cv, iv = [], []
+        for m in c_mets:
+            try:
+                v = float(m.get(key))
+                if np.isfinite(v):
+                    cv.append(v)
+            except (TypeError, ValueError):
+                pass
+        for m in i_mets:
+            try:
+                v = float(m.get(key))
+                if np.isfinite(v):
+                    iv.append(v)
+            except (TypeError, ValueError):
+                pass
+        if not cv or not iv:
+            continue
+        cm, im = float(np.median(cv)), float(np.median(iv))
+        keys[key] = {"incumbent": im, "challenger": cm, "delta": cm - im,
+                     "rel": (cm - im) / max(abs(im), 1e-9),
+                     "polarity": metric_polarity(key)}
+    regressions, repairs = [], []
+    for key, row in keys.items():
+        move = row["polarity"] * row["delta"]
+        scale = max(abs(row["incumbent"]), 1e-9)
+        if move < -rel_eps * scale:
+            regressions.append(key)
+        elif move > rel_eps * scale:
+            repairs.append(key)
+    return {"keys": keys, "regressions": regressions, "repairs": repairs}
+
+
 # ── evolution engine ────────────────────────────────────────────────────
 
 class CodeEvolve:
@@ -2250,7 +2320,7 @@ class CodeEvolve:
         self._seen_ops: set[tuple] = set()      # (mutator_src_h, op_sig)
         # eval pool (created lazily in run)
         self._epool = None
-        self._inc_cache: tuple | None = None    # (inc_h, scores, eval_n)
+        self._inc_cache: tuple | None = None    # (inc_h, scores, eval_n, mets)
         # island -> elite list [(code, score, hash)]
         self.elites: list[list[tuple[str, float, str]]] = \
             [[] for _ in range(cfg.islands)]
@@ -2442,7 +2512,8 @@ class CodeEvolve:
         return self._eval(code, workdir, tag)
 
     def _verified(self, code: str, cand_score: float,
-                  workdir: Path) -> tuple[bool, dict]:
+                  workdir: Path,
+                  first_metrics: dict | None = None) -> tuple[bool, dict]:
         """Replicate challenger + incumbent evals; challenger must win by a
         noise-aware margin. Challenger reps always fresh; incumbent reps
         are re-benched only every `inc_stale` evals (cached in between —
@@ -2474,16 +2545,24 @@ class CodeEvolve:
         else:
             results = []
         c_scores = [cand_score]
+        c_mets = [first_metrics] if first_metrics else []
         for res in results[:r - 1]:
             c_scores.append(self._score(res.get("metrics", {}))
                             if res.get("ok") else -1e9)
+            if res.get("ok"):
+                c_mets.append(res.get("metrics", {}))
+        i_mets: list[dict] = []
         if need_inc:
             i_scores = [self._score(res.get("metrics", {}))
                         if res.get("ok") else -1e9
                         for res in results[r - 1:]]
-            self._inc_cache = (inc_h, i_scores, self._eval_n)
+            i_mets = [res.get("metrics", {})
+                      for res in results[r - 1:] if res.get("ok")]
+            self._inc_cache = (inc_h, i_scores, self._eval_n, i_mets)
         elif self._inc_cache is not None and inc_h == self._inc_cache[0]:
             i_scores = list(self._inc_cache[1])
+            i_mets = list(self._inc_cache[3]) if len(self._inc_cache) > 3 \
+                else []
         else:
             i_scores = []
         # Median, not mean: under shared-GPU contention a single load
@@ -2506,6 +2585,11 @@ class CodeEvolve:
              if pooled > 0 else float("inf") * np.sign(cm - im or 1))
         ev = {"challenger_mean": cm, "incumbent_mean": im, "reps": r,
               "margin": margin, "delta": cm - im, "z": float(z)}
+        if c_mets and i_mets:
+            # Question-level audit: per-metric repair/regression deltas at
+            # promotion time. Single scalar scores hide regressions on
+            # secondary metrics — the ledger keeps them visible.
+            ev["metric_audit"] = metric_deltas(c_mets, i_mets)
         return (cm > im + margin), ev
 
     # ── prompt + insights ────────────────────────────────────────────
@@ -3862,7 +3946,8 @@ class CodeEvolve:
         promoted = False
         if res.get("ok") and self._fits_budgets(res["metrics"]) \
                 and score > self.incumbent_score:
-            ok, ev = self._verified(code, score, workdir)
+            ok, ev = self._verified(code, score, workdir,
+                                    first_metrics=res.get("metrics"))
             if ok and ev["challenger_mean"] <= self.incumbent_score:
                 # Beat the re-measured incumbent under concurrent GPU
                 # contention but NOT the recorded best — a regression
@@ -3887,10 +3972,21 @@ class CodeEvolve:
                 self._write_status()
                 promoted = True
                 self._push_elite(island, code, ev["challenger_mean"], ch)
+                audit = ev.get("metric_audit") or {}
+                reg = [k for k in audit.get("regressions", [])
+                       if k != self.metric]
+                rep = [k for k in audit.get("repairs", [])
+                       if k != self.metric]
+                audit_note = ""
+                if reg:
+                    audit_note += f" | regress: {','.join(reg[:4])}"
+                if rep:
+                    audit_note += f" | repair: {','.join(rep[:4])}"
                 self._write_insight(
                     "win",
                     f"{self.target.name}: {self.metric} "
-                    f"{self._raw_metric():.6g} via {self._gist(code)}",
+                    f"{self._raw_metric():.6g} via {self._gist(code)}"
+                    f"{audit_note}",
                     ev["delta"], ev["challenger_mean"])
                 # Same-model judge: critique the promotion while both
                 # versions are in scope — the critique lands in
@@ -3907,7 +4003,7 @@ class CodeEvolve:
                     print(f"[cevolve] eval {self._eval_n} "
                           f"{self.target.name}: NEW BEST "
                           f"{self._raw_metric():.6g} "
-                          f"(+{ev['delta']:.4f} {zs})")
+                          f"(+{ev['delta']:.4f} {zs}){audit_note}")
         if not promoted:
             if not res.get("ok"):
                 # Plausible-but-wrong rejects (compiled, reached a real
