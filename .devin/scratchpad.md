@@ -4623,3 +4623,13 @@ sites found and fixed (now print warnings):
 
 Lesson for future audits: count TYPED vs BARE excepts separately, and check
 whether failure results propagate before flagging a site.
+
+## KV2 x CaptureKV composition landed (committed)
+
+ctivation_replay_fn in kv2_kv.py: stage-2 reconstruction WITHOUT model
+forward pass — regenerate queries exactly as q = act @ w_q.T from captured
+layer-input activations. Paper pays a replay forward; we pay nothing when
+prefill activations are captured. 15/15 tests. Engine wiring still needed:
+capture per-layer input activations at prefill (CaptureKVCache already has
+the storage concept), pass w_q per layer, optional rope_fn. Then needle
+benchmark vs snapkv at 2-10% budgets.
