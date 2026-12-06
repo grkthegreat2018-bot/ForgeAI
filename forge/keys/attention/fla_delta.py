@@ -14,12 +14,15 @@ Semantics (verified against fla's naive references):
     S_t = Diag(γ)S + k vᵀ + β(αᵀS) with a_dplr = −(a⊙e⊙k), b_dplr = k,
     v_dplr = w⊙v. Exact, not an approximation.
 
-WINDOWS/TRITON PIN: flash-linear-attention 0.6.0 requires
-``triton.experimental.gluon`` which triton-windows 3.4.0.post21 does not
-ship — ``import fla`` fails at top level. Pin ``fla==0.4.2`` +
-``fla-core==0.4.2`` + ``einops`` (installed --no-deps to avoid the
-transformers>=5 bump). Verified importable + runnable on the RTX 5070
-(SM120) box.
+WINDOWS/TRITON PIN (updated 2026-12-05): flash-linear-attention==0.5.2 +
+fla-core==0.5.2 (installed --no-deps) verified importable + runnable on the
+RTX 5070 (SM120) box with triton 3.6.0 + transformers 4.57.6. The original
+pin (0.6.0 needs ``triton.experimental.gluon``) no longer applies — triton
+3.6 ships gluon. 0.6.x is blocked by NEW constraints instead: fla 0.6.1
+requires transformers>=5 (``PreTrainedConfig`` import moved) at package
+init, and self-warns that Blackwell SM120 wants triton>=3.7.1 (3.9
+recommended) or GDN2 kernels can hit illegal memory accesses. Upgrade to
+0.6.x is therefore coupled to the transformers-v5 migration, not to triton.
 
 Both wrappers return ``None`` when the fast path can't run (fla absent,
 CPU tensors, or T<2 where the 1-step naive loop is already minimal).
