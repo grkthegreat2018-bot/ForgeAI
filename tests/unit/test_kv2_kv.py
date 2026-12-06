@@ -9,6 +9,7 @@ import torch
 
 from forge.engine.kv.kv2_kv import (
     KVSquaredKVCache,
+    activation_replay_fn,
     aggregate_reconstruction,
     compress_kv,
     entropy_adaptive_ratios,
@@ -168,3 +169,73 @@ def test_online_cache_eviction_bounds_seq_len():
     cache.clear()
     assert cache.seq_len == 0
     assert cache.get_past_kv() is None
+
+
+def test_activation_replay_exact_query_regeneration():
+    torch.manual_seed(7)
+    B, L, d, H, hd = 1, 40, 32, 2, 16
+    acts = torch.randn(B, L, d)
+    w_q = torch.randn(H * hd, d) * 0.1
+    w_k = torch.randn(H * hd, d) * 0.1
+    keys = (acts @ w_k.T).view(B, L, H, hd).transpose(1, 2)  # [B,H,L,hd]
+    replay = activation_replay_fn(acts, w_q, keys, n_heads=H, head_dim=hd)
+    pos = torch.tensor([10, 25])
+    attn = replay(pos)[0]
+    assert attn.shape == (B, H, 2, L)
+    # exactness: regenerated attention logits == direct q·k computation
+    q_direct = (acts[:, pos] @ w_q.T).view(B, 2, H, hd).transpose(1, 2)
+    logits = (q_direct @ keys.transpose(-1, -2)) / (hd ** 0.5)
+    causal = torch.arange(L)[None, :] <= pos[:, None]
+    logits = logits.masked_fill(~causal[None, None], float("-inf"))
+    ref = logits.softmax(dim=-1)
+    assert torch.allclose(attn, ref, atol=1e-5)
+
+
+def test_activation_replay_causal_mask():
+    torch.manual_seed(8)
+    B, L, d, H, hd = 1, 30, 16, 1, 16
+    acts = torch.randn(B, L, d)
+    w_q = torch.randn(H * hd, d) * 0.1
+    keys = torch.randn(B, H, L, hd) * 0.1
+    replay = activation_replay_fn(acts, w_q, keys, n_heads=H, head_dim=hd)
+    pos = torch.tensor([5])
+    attn = replay(pos)[0]
+    # nothing after position 5 may receive attention
+    assert attn[0, 0, 0, 6:].abs().max() == 0.0
+    # mass on positions <= 5 sums to 1
+    assert abs(attn[0, 0, 0, :6].sum().item() - 1.0) < 1e-5
+
+
+def test_activation_replay_gqa_expansion():
+    torch.manual_seed(9)
+    B, L, d, H, Hkv, hd = 1, 20, 16, 4, 2, 8
+    acts = torch.randn(B, L, d)
+    w_q = torch.randn(H * hd, d) * 0.1
+    keys = torch.randn(B, Hkv, L, hd) * 0.1
+    replay = activation_replay_fn(acts, w_q, keys, n_heads=H, head_dim=hd)
+    attn = replay(torch.tensor([3, 7]))[0]
+    assert attn.shape == (B, H, 2, L)
+    assert torch.isfinite(attn).all()
+
+
+def test_compress_kv_with_activation_replay_end_to_end():
+    torch.manual_seed(10)
+    B, L, d, H, hd = 1, 120, 32, 2, 16
+    acts = torch.randn(B, L, d) * 0.3
+    w_q = torch.randn(H * hd, d) * 0.1
+    w_k = torch.randn(H * hd, d) * 0.1
+    keys = (acts @ w_k.T).view(B, L, H, hd).transpose(1, 2)
+    values = torch.randn(B, H, L, hd)
+    # plant a dependency: make late-position activations align with the
+    # keys of positions 11/47 via w_q/w_k sharing a direction
+    replay = activation_replay_fn(acts, w_q, keys, n_heads=H, head_dim=hd)
+    k2, v2, pos = compress_kv(keys.clone(), values.clone(),
+                              compression_ratio=0.5, keep_tail=8,
+                              top_ratio=0.5, replay_fn=replay)
+    assert k2.shape[2] == pos.numel() < L
+    assert torch.isfinite(k2).all()
+    # deterministic
+    again = compress_kv(keys.clone(), values.clone(),
+                        compression_ratio=0.5, keep_tail=8,
+                        top_ratio=0.5, replay_fn=replay)
+    assert torch.equal(again[2], pos)

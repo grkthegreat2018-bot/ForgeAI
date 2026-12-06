@@ -173,6 +173,52 @@ def eviction_keep_mask(final_scores: torch.Tensor, compression_ratio: float,
     return keep_mask
 
 
+def activation_replay_fn(acts: torch.Tensor, w_q: torch.Tensor,
+                         keys: torch.Tensor, n_heads: int,
+                         head_dim: int, rope_fn=None):
+    """Build a stage-2 replay_fn from stored layer-input activations.
+
+    Novel composition (directive C): KV² reconstruction + CaptureKV-style
+    activation caching. The paper replays selected positions through the
+    model with a forward pass to regenerate their queries; when layer-input
+    activations were captured during prefill, the same queries regenerate
+    EXACTLY as q = act @ w_q.T — zero forward-pass cost, bit-identical
+    result up to numerics.
+
+    acts:  [B, L, d_model] input activations of THIS layer, captured at
+           prefill (the same tensor CaptureKVCache stores).
+    w_q:   query projection weight [n_heads*head_dim, d_model] (nn.Linear
+           layout — applied as acts @ w_q.T).
+    keys:  [B, H_kv, L, head_dim] cached (post-RoPE) keys for this layer.
+    rope_fn(q, positions) -> q: optional RoPE applier for the regenerated
+           queries, positions [S]. Without it scores are unrotated —
+           honest approximation, documented in the module docstring.
+    Returns replay_fn(positions) -> [attn] with attn [B, H, S, L],
+    causal-masked exactly as the original forward was.
+    """
+    d_model = acts.shape[-1]
+
+    def replay(positions: torch.Tensor) -> list[torch.Tensor]:
+        pos = positions.to(acts.device)
+        sel = acts[:, pos, :]                                  # [B, S, d]
+        q = sel @ w_q.T.to(acts.dtype)                         # [B, S, H*hd]
+        B, S, _ = q.shape
+        q = q.view(B, S, n_heads, head_dim).transpose(1, 2)    # [B, H, S, hd]
+        if rope_fn is not None:
+            q = rope_fn(q, pos)
+        k = keys.float()                                       # [B, H_kv, L, hd]
+        if k.shape[1] != n_heads:
+            k = k.repeat_interleave(n_heads // k.shape[1], dim=1)
+        attn = (q.float() @ k.transpose(-1, -2)) / (head_dim ** 0.5)
+        # causal mask: query at pos p attends only to cache positions <= p
+        L = k.shape[2]
+        causal = torch.arange(L, device=attn.device)[None, :] <= pos[:, None]
+        attn = attn.masked_fill(~causal[None, None], float("-inf"))
+        return [attn.softmax(dim=-1)]
+
+    return replay
+
+
 def compress_kv(keys: torch.Tensor, values: torch.Tensor,
                 compression_ratio: float, chunk_size: int = 4096,
                 top_ratio: float | None = None, keep_tail: int = 128,
