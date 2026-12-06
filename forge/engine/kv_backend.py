@@ -392,7 +392,7 @@ _LAZY_KV_STRATEGIES = frozenset({
     "hqe_kv", "kvzip", "spectral", "residual_stream", "hyquant",
     "hisparse", "evo_sparse", "vegas", "capture", "vtoken",
     "auto_context", "matryoshka", "filler", "beacon", "flux",
-    "anchor", "metakv",
+    "anchor", "metakv", "kvsquared",
 })
 
 #: Strategies whose work the decode loop actually invokes (AUDIT A2):
