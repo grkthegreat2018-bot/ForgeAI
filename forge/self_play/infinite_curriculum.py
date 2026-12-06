@@ -2693,8 +2693,13 @@ class InfiniteCurriculum:
                 return {"stdout": r.get("stdout", ""),
                         "stderr": r.get("stderr", ""),
                         "returncode": r.get("returncode", -1)}
-            except Exception:
-                pass  # fall through to one-shot for THIS call
+            except Exception as exc:
+                if not getattr(self, "_persistent_exec_warned", False):
+                    self._persistent_exec_warned = True
+                    print(f"  [Curriculum] persistent sandbox failing "
+                          f"({type(exc).__name__}: {exc}) — degrading to "
+                          f"one-shot exec; further occurrences suppressed")
+            # fall through to one-shot for THIS call
         return self._execute_sandbox_oneshot(code, timeout_s=timeout_s)
 
     def _execute_sandbox_oneshot(self, code: str,
@@ -3758,8 +3763,10 @@ Provide a simpler version that handles a subset of the problem. Just the descrip
                     loaded = {d for d in rows if isinstance(d, str)}
                     self._seen_descriptions.update(loaded)
                     print(f"  [Curriculum] Loaded {len(loaded)} seen descriptions")
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"  [Curriculum] WARN: corrupt seen-descriptions "
+                      f"cache ({type(exc).__name__}) — task dedup state "
+                      f"lost, curriculum may repeat tasks")
         self._seen_desc_tokens = [
             self._desc_tokens(d) for d in self._seen_descriptions]
         if self._seen_fp_path.exists():

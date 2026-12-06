@@ -312,6 +312,10 @@ def _worker_main(job_q, result_q, target_path: str, max_jobs: int,
         try:
             result_q.put((jid, res), timeout=10)
         except Exception:
+            print(f"[eval_pool] worker result_q put FAILED for job {jid} "
+                  f"— result lost, parent will time out",
+                  file=__import__("sys").stderr)
+            traceback.print_exc(limit=2)
             return
         if drifted is not None:
             return                # state untrusted — parent respawns
@@ -411,7 +415,9 @@ class EvalPool:
                 assign_to_job(handle, mem_bytes=self.mem_cap_bytes,
                               allow_children=True)
         except Exception:
-            pass
+            print(f"[eval_pool] Job Object attach FAILED for worker {wid} "
+                  f"— memory cap NOT enforced on this worker",
+                  file=__import__("sys").stderr)
         return _Worker(proc, job_q, wid)
 
     def _respawn(self, w: _Worker) -> _Worker:

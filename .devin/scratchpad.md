@@ -4602,3 +4602,24 @@ attention keys + gdn2_key.py. Port-first per directive A:
 4. Memory math: KV cost only for attention-routed tokens — measure routing entropy at init.
 
 **Then:** #3 SelfWrite probe, #4 CARAT allocator (grpo_trainer), #5 HeadStart drafting.
+
+## 2026-12-06 — bare-except audit verdict (critique item CLOSED)
+
+Audited all three hot spots instead of mechanically sweeping. Verdict: the
+"~80 silent excepts" count was mostly defensible — eval_pool's majority
+return error dicts w/ tracebacks or guard best-effort teardown; curriculum's
+are typed except OSError around IO; code_evolve samples were defensive
+fallbacks (path compare, cuda empty_cache). Four genuinely-invisible failure
+sites found and fixed (now print warnings):
+
+1. eval_pool result_q put failure — eval result silently vanished, parent
+   just timed out (now stderr + traceback).
+2. eval_pool Job Object attach failure — memory cap silently UNENFORCED on
+   the worker (security-relevant; now stderr).
+3. curriculum persistent-sandbox degradation — every call silently fell back
+   to slower one-shot exec (now prints once, suppresses repeats).
+4. curriculum corrupt seen-descriptions cache — dedup state silently lost,
+   curriculum would repeat tasks (now prints).
+
+Lesson for future audits: count TYPED vs BARE excepts separately, and check
+whether failure results propagate before flagging a site.
