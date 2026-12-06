@@ -2204,6 +2204,21 @@ D:\windsurf\ForgeAI\venv\Scripts\python.exe D:\windsurf\ForgeAI\scripts\bench_lo
   frozen 8-item `_CAPABILITY_PROBE` scored on each epoch's candidate;
   `capability_score` per-epoch + `capability_trajectory` last-25 land in
   status.json (`--no-capability-probe` to disable).
+- **A14b editor trajectory** (same file, 2026-12-05): frozen 4-seed
+  `_EDITOR_PROBE` — parse-level validity of greedy task proposals on the
+  candidate, scored via the canonical `_parse_proposal` on a stub host.
+  `editor_score`/`editor_trajectory` land beside the capability fields.
+  Gödel-guard: editing skill is measured separately from target
+  capability because self-modification can improve task scores while
+  editor quality stagnates (arXiv 2612.06167). NEVER edit the probe
+  seeds — comparability breaks.
+- **Evolve promotion metric audit** (`forge/evolution/code_evolve.py`,
+  2026-12-05): `_verified` collects per-rep metric dicts for challenger
+  AND incumbent; `metric_deltas()` computes per-key median repair/
+  regression moves (heuristic polarity — key-name based, advisory) and
+  the win insight + verbose log now carry `regress:`/`repair:` key lists
+  so secondary-metric regressions are visible at promotion time instead
+  of hidden behind the scalar target metric.
 - **A3 hygiene**: `scripts/check_assets.py` (tokenizer/checkpoint
   gate), `tests/unit/test_research_import_ratchet.py` (pins forge/
   `research.*` imports at 61 — shrink-only), CI ruff ratchet

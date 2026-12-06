@@ -50,3 +50,66 @@ def test_probe_no_engine_returns_none():
     loop = _loop()
     loop._engine = None
     assert loop._capability_probe() is None
+
+
+# ── editor probe (Gödel-guard) ───────────────────────────────────────
+
+VALID_PROPOSAL = (
+    "# Task: double each element\n"
+    "def solve(xs):\n"
+    "    return [x * 2 for x in xs]\n"
+    "# solve([1, 2]) == [2, 4]\n"
+    "# solve([3]) == [6]\n"
+    "# solve([]) == []\n"
+)
+
+
+def test_editor_probe_scores_parseable_proposals():
+    loop = _loop()
+    engine = MagicMock()
+    engine.generate.return_value = VALID_PROPOSAL
+    loop._engine = engine
+
+    result = loop._editor_probe()
+
+    assert result["n"] == 4
+    assert result["valid"] == 4
+    assert result["score"] == 1.0
+    assert len(result["details"]) == 4
+
+
+def test_editor_probe_counts_unparseable_output():
+    loop = _loop()
+    engine = MagicMock()
+    engine.generate.return_value = "I cannot propose a task today."
+    loop._engine = engine
+
+    result = loop._editor_probe()
+
+    assert result["valid"] == 0
+    assert result["score"] == 0.0
+
+
+def test_editor_probe_mixed_output_tracks_fraction():
+    loop = _loop()
+    engine = MagicMock()
+    outputs = iter([VALID_PROPOSAL, "junk", VALID_PROPOSAL, "more junk"])
+    engine.generate.side_effect = lambda prompt, **kw: next(outputs)
+    loop._engine = engine
+
+    result = loop._editor_probe()
+
+    assert result["valid"] == 2
+    assert result["score"] == 0.5
+
+
+def test_editor_probe_disabled_returns_none():
+    loop = _loop(enabled=False)
+    loop._engine = MagicMock()
+    assert loop._editor_probe() is None
+
+
+def test_editor_probe_no_engine_returns_none():
+    loop = _loop()
+    loop._engine = None
+    assert loop._editor_probe() is None

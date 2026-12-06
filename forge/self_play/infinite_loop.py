@@ -861,6 +861,41 @@ _CAPABILITY_PROBE: list[dict] = [
 ]
 
 
+# Frozen editor probe (Gödel-guard): fixed propose-prompt seeds measuring
+# the model's ability to emit parseable task specs. NEVER edit these —
+# the trajectory is only comparable across epochs while the probe is fixed.
+# Editing skill is scored separately from target capability because
+# self-modification can improve task scores while editor quality silently
+# stagnates or regresses (arXiv 2612.06167).
+_EDITOR_PROBE: list[dict] = [
+    {"domain": "algorithms", "difficulty": "easy", "example_idx": 0,
+     "sig": "(xs: list) -> list",
+     "desc": "a simple list transformation task"},
+    {"domain": "algorithms", "difficulty": "medium", "example_idx": 0,
+     "sig": "(n: int) -> int",
+     "desc": "a numeric computation task with edge cases"},
+    {"domain": "strings", "difficulty": "easy", "example_idx": 0,
+     "sig": "(s: str) -> str",
+     "desc": "a string manipulation task"},
+    {"domain": "math", "difficulty": "medium", "example_idx": 0,
+     "sig": "(a: int, b: int) -> int",
+     "desc": "a two-argument arithmetic task"},
+]
+
+
+class _EditorParseStub:
+    """Minimal host for InfiniteCurriculum._parse_proposal — the method
+    only touches _task_counter and _unique_task_id. Binding it to this
+    stub keeps probe parsing on the canonical parser (no logic copy)
+    without constructing a full curriculum or polluting its state."""
+
+    def __init__(self):
+        self._task_counter = 0
+
+    def _unique_task_id(self, base: str) -> str:
+        return base
+
+
 class InfiniteSelfPlayLoop:
     """The unified AZR self-play → finetune → evaluate → promote loop."""
 
@@ -902,6 +937,9 @@ class InfiniteSelfPlayLoop:
         self._monitor = None
         # Capability trajectory (A14): one {"epoch", "score"} per epoch.
         self._capability_history: list[dict] = []
+        # Editor trajectory (Gödel-guard): frozen-probe editing score per
+        # epoch, tracked separately from target capability.
+        self._editor_history: list[dict] = []
         # fast_eval base-result cache: the base checkpoint only changes on
         # promotion, so its ~46-test eval pass is identical work every
         # epoch until then. Caching (question set + scores) halves the
@@ -3479,6 +3517,7 @@ class InfiniteSelfPlayLoop:
             # frozen capability probe (A14). Previously dead code:
             # _finetune freed the engine, so this always returned None.
             capability = self._capability_probe()
+            editor = self._editor_probe()
         except Exception as e:
             print(f"  Eval failed: {e}")
             import traceback; traceback.print_exc()
@@ -3543,6 +3582,7 @@ class InfiniteSelfPlayLoop:
             "winner": winner,
             "efficiency_promotion": eff_promotion,
             "capability_probe": capability,
+            "editor_probe": editor,
             "details": results,
         }
 
@@ -3579,6 +3619,54 @@ class InfiniteSelfPlayLoop:
               f"({score:.0%})")
         return {"score": score, "correct": correct,
                 "n": len(_CAPABILITY_PROBE), "answers": answers}
+
+    def _editor_probe(self) -> dict | None:
+        """Gödel-guard: score the candidate's EDITING skill on frozen
+        propose prompts, separately from target capability. Parse-level
+        validity (canonical _parse_proposal, no execution) on greedy
+        generations — deterministic given the weights, so the trajectory
+        tracks editor quality rather than sampling luck. Cheap: 4 short
+        generations on the already-loaded engine. Gated on the same
+        capability_probe config flag."""
+        if not getattr(self.config, "capability_probe", False):
+            return None
+        if self._engine is None:
+            return None
+        from forge.self_play.infinite_curriculum import (
+            CHAT_PROPOSE_PROMPT, InfiniteCurriculum, _PROPOSE_EXAMPLE_BANK)
+        valid = 0
+        details = []
+        try:
+            for seed in _EDITOR_PROBE:
+                prompt = CHAT_PROPOSE_PROMPT.format(
+                    domain=seed["domain"], difficulty=seed["difficulty"],
+                    signature=seed["sig"], desc_hint=seed["desc"],
+                    example=_PROPOSE_EXAMPLE_BANK[
+                        seed["example_idx"] % len(_PROPOSE_EXAMPLE_BANK)],
+                    avoid_hint="")
+                try:
+                    text = self._engine.generate(
+                        prompt, max_new_tokens=640,
+                        temperature=0.0, finish_sentence=False)
+                    if isinstance(text, dict):
+                        text = text.get("text", "")
+                except Exception as e:
+                    text = ""
+                    print(f"  editor probe gen failed: {e}")
+                task = InfiniteCurriculum._parse_proposal(
+                    _EditorParseStub(), text or "",
+                    seed["domain"], seed["difficulty"], "engine")
+                ok = task is not None
+                valid += int(ok)
+                details.append({"domain": seed["domain"], "parsed": ok})
+        except Exception as e:
+            print(f"  editor probe failed: {e}")
+            return None
+        score = valid / len(_EDITOR_PROBE)
+        print(f"  Editor probe: {valid}/{len(_EDITOR_PROBE)} "
+              f"({score:.0%})")
+        return {"score": score, "valid": valid,
+                "n": len(_EDITOR_PROBE), "details": details}
 
     # ── Phase 4: Promote/Demote ──────────────────────────────────────
 
@@ -3820,6 +3908,10 @@ class InfiniteSelfPlayLoop:
             if isinstance(cap, dict) and cap.get("score") is not None:
                 self._capability_history.append(
                     {"epoch": self.epoch, "score": cap["score"]})
+            ed = ev.get("editor_probe") if isinstance(ev, dict) else None
+            if isinstance(ed, dict) and ed.get("score") is not None:
+                self._editor_history.append(
+                    {"epoch": self.epoch, "score": ed["score"]})
             self._status_writer.epoch_done(
                 self.epoch, self.config.max_epochs,
                 train_rate=sp.get("success_rate", 0.0)
@@ -3830,11 +3922,14 @@ class InfiniteSelfPlayLoop:
                 promoted=bool(phases.get("promoted", False)),
                 capability_score=cap.get("score") if isinstance(cap, dict)
                 else None,
+                editor_score=ed.get("score") if isinstance(ed, dict)
+                else None,
                 elapsed_s=elapsed,
                 best_checkpoint=self.best_checkpoint)
             self._status_update(
                 step=self.epoch,
                 capability_trajectory=self._capability_history[-25:],
+                editor_trajectory=self._editor_history[-25:],
                 topic=sp.get("domain", "") if isinstance(sp, dict) else "")
         print(f"\n  Epoch {self.epoch} done in {elapsed}s")
         print(f"  Best checkpoint: {self.best_checkpoint}")

@@ -4575,3 +4575,10 @@ Research surface now ~fully mapped; recommend pivoting to implementation.
 - torch.load weights_only=False sites = documented residuals; r20_memory_optimizers TypeError-fallback ~dead code (weights_only kwarg since torch 1.13).
 - 49 FORGE_* env vars; 1 star-import; hardcoded paths ~0 - hygiene good.
 - NEXT: repeated-eval gates + editor-vs-target metrics for evolve loops (digest top-10 #8); fla pin re-check; consider logging on bare except:pass in evolve paths.
+
+## 2026-12-05 - evolve gates + fla unpick (both done)
+- fla 0.4.2->0.5.2 in venv: gluon ships in triton 3.6 (original blocker gone). 0.6.x blocked by NEW constraints: transformers>=5 at pkg init + SM120 wants triton>=3.7.1 per fla's own warning. fla_delta+kvq tests 13/13.
+- Metric-level regression tracking in code_evolve._verified: per-rep metric dicts collected both sides, metric_deltas() per-key median repair/regression (heuristic polarity, advisory), win insight + verbose carry regress:/repair: key lists. _inc_cache now 4-tuple.
+- Editor-vs-target: infinite_loop._editor_probe - frozen 4-seed probe, greedy parse-validity via canonical _parse_proposal on _EditorParseStub (no curriculum state pollution). editor_score/editor_trajectory in status.json next to capability. Seeds frozen forever.
+- Tests: test_code_evolve 73/73, capability_probe 9/9, full loop-adjacent batch 199/199.
+- GOTCHA: PowerShell Get-Content/Set-Content mangles UTF8 test files (PS5.1 ANSI default) - corrupted test_code_evolve.py mid-session, restored via git checkout; use edit tool for non-ASCII files.
