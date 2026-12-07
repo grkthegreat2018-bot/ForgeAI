@@ -245,6 +245,8 @@ def main() -> None:
     ap.add_argument("--query-window", type=int, default=0,
                     help="attention-replay query width; 0 uses the protected tail")
     ap.add_argument("--seed", type=int, default=17)
+    ap.add_argument("--tag", default="",
+                    help="free-form label stored on every JSONL record")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
@@ -296,6 +298,8 @@ def main() -> None:
                     "depth": depth,
                     "budget_frac": frac,
                     "budget_tokens": total_budget,
+                    "seed": args.seed,
+                    "tag": args.tag,
                     **r,
                 }
                 OUT.parent.mkdir(exist_ok=True)
