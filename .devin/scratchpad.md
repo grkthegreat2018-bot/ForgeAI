@@ -4674,3 +4674,8 @@ Next high-value steps:
 - Added first-compaction needle-survivor instrumentation to `scripts/bench_kv_needle.py`.
 - At ctx1024/depth0.5/budget10%, both SnapKV and KV2 retained 16/18 needle-sentence token positions in the first compaction, yet outputs remained wrong (`snapkv` partial prefix, `kvsquared` near-miss with inserted digits).
 - Interpretation: first-pass importance scoring is not the dominant failure. Suspect degradation during repeated generated-token compactions: after the first compaction, physical positions no longer map to original prefill positions, activation replay is discarded, and fallback KeyDiff scores cannot distinguish needle positions. Correct fix likely needs persistent per-survivor logical position metadata and hybrid scoring that can keep exact prefill evidence while accounting for newly generated tail tokens.
+
+## 2026-12-06 persistent KV survivor-position foundation
+- `_forge_positions` now accompanies `_forge_logical_len`: compaction maps kept physical slots back to original stream positions, and attention concatenation appends the logical positions of newly generated tokens.
+- Regression test verifies first-compaction survivor positions remain within the original prefill span and the next generated token receives the logical end position.
+- This is only the foundation for correct repeated compaction; replay-aware rescoring still must use these positions rather than treating compressed slots as original token indices.

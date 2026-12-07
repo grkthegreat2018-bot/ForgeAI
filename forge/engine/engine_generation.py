@@ -1336,13 +1336,19 @@ class _GenerationMixin:
                 if not (over or due):
                     return past_kv
             logical_lens = {}
+            logical_positions = {}
             if isinstance(past_kv, (list, tuple)):
                 for i, e in enumerate(past_kv):
                     if (isinstance(e, tuple) and len(e) == 2
                             and torch.is_tensor(e[0]) and e[0].dim() >= 3):
                         logical_lens[i] = int(getattr(
                             e[0], "_forge_logical_len", e[0].shape[-2]))
+                        pos = getattr(e[0], "_forge_positions", None)
+                        if not (torch.is_tensor(pos) and pos.numel() == e[0].shape[-2]):
+                            pos = torch.arange(e[0].shape[-2], device=e[0].device)
+                        logical_positions[i] = pos
             compacted = compact(past_kv)
+            keep = getattr(cache, "last_keep_positions", None)
             # Physical eviction must not rewind RoPE time. Re-stamp each
             # surviving K tensor with the logical pre-compaction length;
             # Attention concatenation increments that metadata per token.
@@ -1355,6 +1361,12 @@ class _GenerationMixin:
                             and torch.is_tensor(e[0])):
                         try:
                             e[0]._forge_logical_len = logical_len
+                            pos = logical_positions.get(i)
+                            if (torch.is_tensor(keep) and pos is not None
+                                    and keep.numel() == e[0].shape[-2]
+                                    and keep.device == pos.device
+                                    and int(keep.max().item()) < pos.numel()):
+                                e[0]._forge_positions = pos[keep]
                         except Exception:
                             pass
             return compacted

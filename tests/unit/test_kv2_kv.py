@@ -416,6 +416,10 @@ def test_compacted_cache_preserves_logical_rope_position_metadata():
     logits, past = eng._prefill(ids)
     assert past[2][0].shape[-2] <= 8
     assert getattr(past[2][0], "_forge_logical_len", None) == 20
+    pos0 = getattr(past[2][0], "_forge_positions", None)
+    assert torch.is_tensor(pos0)
+    assert pos0.numel() == past[2][0].shape[-2]
+    assert int(pos0.max()) < 20
 
     nxt = logits[:, -1].argmax(-1, keepdim=True)
     with torch.inference_mode():
@@ -423,6 +427,10 @@ def test_compacted_cache_preserves_logical_rope_position_metadata():
     _logits2, past2 = unpack_output_with_kv(out)
     assert past2[2][0].shape[-2] == past[2][0].shape[-2] + 1
     assert getattr(past2[2][0], "_forge_logical_len", None) == 21
+    pos1 = getattr(past2[2][0], "_forge_positions", None)
+    assert torch.is_tensor(pos1)
+    assert pos1.numel() == past2[2][0].shape[-2]
+    assert int(pos1[-1]) == 20
 
 
 def test_engine_chunked_prefill_wires_activation_replay_into_kvsquared():

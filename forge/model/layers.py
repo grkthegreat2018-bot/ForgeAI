@@ -434,9 +434,17 @@ class GroupedQueryAttention(nn.Module):
             k = torch.cat([past_key_value[0], k], dim=-2)
             v = torch.cat([past_key_value[1], v], dim=-2)
             # Eviction compacts the physical cache but not time itself:
-            # carry the original sequence length across the concatenated
-            # tensor so the next step's RoPE offset remains correct.
+            # carry the original sequence length and survivor positions
+            # across the concatenated tensor so the next step's RoPE offset
+            # and compaction scoring remain anchored to the original stream.
             k._forge_logical_len = logical_past_len + T
+            old_positions = getattr(past_key_value[0], "_forge_positions", None)
+            if not (torch.is_tensor(old_positions)
+                    and old_positions.numel() == past_key_value[0].shape[-2]):
+                old_positions = torch.arange(logical_past_len, device=k.device)
+            new_positions = torch.arange(
+                logical_past_len, logical_past_len + T, device=k.device)
+            k._forge_positions = torch.cat([old_positions.to(k.device), new_positions])
 
         # A preallocated cache is the authoritative KV store.  Returning its
         # tensors again as functional presents would silently duplicate the
