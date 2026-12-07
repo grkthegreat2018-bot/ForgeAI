@@ -333,6 +333,9 @@ def test_decode_loop_invokes_bridge():
     from forge.engine import engine_generation as gen
 
     src = inspect.getsource(gen._GenerationMixin._decode_tokens)
-    assert "_maybe_compact_past_kv(past_kv)" in src
+    # Deferred-decode pipelines compact the pending KV tensor; either the
+    # direct or deferred call shape proves the bridge is live.
+    assert ("_maybe_compact_past_kv(past_kv)" in src
+            or "_maybe_compact_past_kv(_pend_kv)" in src)
     src_prefill = inspect.getsource(gen._GenerationMixin._prefill)
     assert "_maybe_compact_past_kv(past_kv, force=True)" in src_prefill

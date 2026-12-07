@@ -1,6 +1,7 @@
 """Generation, batching, tool-calling, streaming, and logprobs mixin for ForgeEngine."""
 import dataclasses
 import json
+import os
 import time
 from collections.abc import Iterator
 from typing import TYPE_CHECKING
@@ -1135,6 +1136,71 @@ class _GenerationMixin:
             prompt, return_tensors="pt",
             add_special_tokens=add_special_tokens).input_ids.to(self.device)
 
+    def _kv2_activation_capture_begin(self, seq_len: int, batch_size: int = 1):
+        """Install one-shot KV² prefill activation capture when worthwhile.
+
+        Capture is limited to prompts that will actually compact. Storage is
+        pinned CPU by default (mixed CPU/GPU memory path); ``gpu`` is available
+        for latency probes and ``off`` disables stage-2 reconstruction. The
+        default 2GB cap covers a 16K-token ForgeLM-scale prompt while keeping
+        host RAM bounded on the 32GB box.
+        """
+        cache = getattr(self, "kv_cache", None)
+        if cache is None or not hasattr(cache, "set_activation_replays"):
+            return None
+        if seq_len <= getattr(cache, "budget", 0):
+            return None
+        mode = os.environ.get("FORGE_KV2_ACT_CAPTURE", "cpu").strip().lower()
+        if mode in ("0", "off", "false", "none", "disable", "disabled"):
+            return None
+        if mode not in ("cpu", "gpu"):
+            self._log(f"Unknown FORGE_KV2_ACT_CAPTURE={mode!r}; using cpu",
+                      level="warn")
+            mode = "cpu"
+        try:
+            max_mb = int(os.environ.get("FORGE_KV2_ACT_MAX_MB", "2048"))
+        except ValueError:
+            max_mb = 2048
+        try:
+            from forge.engine.kv.kv2_kv import KV2ActivationCapture
+            capture = KV2ActivationCapture(
+                self.model, store_device=mode,
+                max_bytes=max_mb * 1024 * 1024,
+                prompt_tokens=seq_len * max(1, batch_size))
+            if capture.start():
+                return capture
+            if (capture.skip_reason and "exceeds cap" in capture.skip_reason
+                    and not getattr(self, "_kv2_capture_cap_warned", False)):
+                self._log(f"KV2 activation replay disabled: {capture.skip_reason}; "
+                          "falling back to KeyDiff scoring", level="warn")
+                self._kv2_capture_cap_warned = True
+        except Exception as e:
+            self._log(f"KV2 activation capture disabled: {e}", level="warn")
+        return None
+
+    def _kv2_activation_capture_finish(self, capture, past_kv):
+        """Build and install reconstruction callbacks after prefill."""
+        if capture is None or past_kv is None:
+            return
+        cache = getattr(self, "kv_cache", None)
+        try:
+            replays, meta = capture.build_replays(past_kv)
+            if cache is not None and replays and hasattr(cache, "set_activation_replays"):
+                cache.set_activation_replays(
+                    replays, meta.get("seq_len", 0), meta=meta)
+                self._log(
+                    "KV2 activation replay captured: "
+                    f"{len(replays)}/{len(meta.get('attention_layers', []))} layers, "
+                    f"{meta.get('capture_bytes', 0) / 1e6:.0f}MB "
+                    f"on {meta.get('store_device', 'cpu')}")
+            if meta.get("mismatches"):
+                self._log(f"KV2 activation replay partial/invalid: "
+                          f"{meta['mismatches'][:3]}", level="warn")
+        except Exception as e:
+            self._log(f"KV2 activation replay setup failed: {e}", level="warn")
+        finally:
+            capture.close()
+
     def _prefill(self, ids: torch.Tensor):
         """Run prefill: process ``ids`` through the model with KV cache.
 
@@ -1171,16 +1237,23 @@ class _GenerationMixin:
             self._log(f"LoopThink L{lo}-{hi} iters={st['iters_run']} "
                       f"({st['stop_reason']})")
             return logits, past_kv
-        with torch.inference_mode():
-            out = self.model(ids, use_cache=True, logits_last_only=True)
-            logits, past_kv = unpack_output_with_kv(out)
-            self.model._forge_prefill_kv = past_kv
-            # R60: the prompt just landed in the cache — compact once if
-            # it already exceeds the strategy's budget (force bypasses
-            # the every-N decode throttle; the strategy still no-ops
-            # when T fits).
-            past_kv = self._maybe_compact_past_kv(past_kv, force=True)
-            return logits, past_kv
+        capture = self._kv2_activation_capture_begin(
+            ids.shape[1], ids.shape[0])
+        try:
+            with torch.inference_mode():
+                out = self.model(ids, use_cache=True, logits_last_only=True)
+                logits, past_kv = unpack_output_with_kv(out)
+                self.model._forge_prefill_kv = past_kv
+        finally:
+            if capture is not None:
+                capture.close()
+        self._kv2_activation_capture_finish(capture, past_kv)
+        # R60: the prompt just landed in the cache — compact once if
+        # it already exceeds the strategy's budget (force bypasses
+        # the every-N decode throttle; the strategy still no-ops
+        # when T fits). KV² consumes its one-shot activation replay here.
+        past_kv = self._maybe_compact_past_kv(past_kv, force=True)
+        return logits, past_kv
 
     def _loopthink_config(self):
         """Parse FORGE_LOOPTHINK once: "lo,hi[,iters[,margin[,gates.pt]]]".
@@ -2191,31 +2264,39 @@ class _GenerationMixin:
             (logits, past_kv) after processing all chunks
         """
         seq_len = ids.shape[1]
-        if seq_len <= chunk_size:
-            # Short prompt — single pass
-            with torch.inference_mode():
-                out = self.model(ids, past_key_values=past_kv,
-                                 use_cache=True, logits_last_only=True)
-                logits, past_kv = unpack_output_with_kv(out)
+        capture = (self._kv2_activation_capture_begin(seq_len, ids.shape[0])
+                   if past_kv is None else None)
+        try:
+            if seq_len <= chunk_size:
+                # Short prompt — single pass
+                with torch.inference_mode():
+                    out = self.model(ids, past_key_values=past_kv,
+                                     use_cache=True, logits_last_only=True)
+                    logits, past_kv = unpack_output_with_kv(out)
+                self._kv2_activation_capture_finish(capture, past_kv)
                 past_kv = self._maybe_compact_past_kv(
                     past_kv, force=True)
-            return logits, past_kv
+                return logits, past_kv
 
-        # Process in chunks
-        offset = 0
-        kv = past_kv
-        logits = None
-        with torch.inference_mode():
-            while offset < seq_len:
-                end = min(offset + chunk_size, seq_len)
-                chunk = ids[:, offset:end]
-                out = self.model(chunk, past_key_values=kv,
-                                 use_cache=True, logits_last_only=True)
-                logits, kv = unpack_output_with_kv(out)
-                offset = end
-            # R60: compact once after the last chunk lands — long
-            # chunked prompts can exceed the strategy budget mid-prefill.
-            kv = self._maybe_compact_past_kv(kv, force=True)
+            # Process in chunks
+            offset = 0
+            kv = past_kv
+            logits = None
+            with torch.inference_mode():
+                while offset < seq_len:
+                    end = min(offset + chunk_size, seq_len)
+                    chunk = ids[:, offset:end]
+                    out = self.model(chunk, past_key_values=kv,
+                                     use_cache=True, logits_last_only=True)
+                    logits, kv = unpack_output_with_kv(out)
+                    offset = end
+        finally:
+            if capture is not None:
+                capture.close()
+        self._kv2_activation_capture_finish(capture, kv)
+        # R60: compact once after the last chunk lands — long
+        # chunked prompts can exceed the strategy budget mid-prefill.
+        kv = self._maybe_compact_past_kv(kv, force=True)
         # Return logits from the last chunk (last position)
         return logits, kv
 

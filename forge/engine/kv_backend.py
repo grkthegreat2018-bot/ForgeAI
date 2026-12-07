@@ -396,14 +396,14 @@ _LAZY_KV_STRATEGIES = frozenset({
 })
 
 #: Strategies whose work the decode loop actually invokes (AUDIT A2):
-#: the only live seam is ``compact_past_kv`` (beacon/anchor/metakv/flux,
-#: via ``_maybe_compact_past_kv``), plus ``standard`` — the honest
+#: the only live seam is ``compact_past_kv`` (beacon/anchor/metakv/flux/
+#: kvsquared, via ``_maybe_compact_past_kv``), plus ``standard`` — the honest
 #: bookkeeping default. EVERY other registered name builds a bookkeeping
 #: object whose append/get are never called; they are kept for R&D but
 #: ``info()`` now reports ``decode_live: False`` + ``dormant`` so
 #: ``diagnostics()``/``stats()`` show effective state, not requested state.
 _LIVE_KV_STRATEGIES = frozenset({
-    "standard", "beacon", "anchor", "metakv", "flux",
+    "standard", "beacon", "anchor", "metakv", "flux", "kvsquared",
 })
 
 

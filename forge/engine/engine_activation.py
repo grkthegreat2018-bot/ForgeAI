@@ -321,6 +321,7 @@ class _ActivationMixin:
         "flux": ["beacon", "s4r", "standard", "cpu_offload"],
         "anchor": ["s4r", "standard", "cpu_offload"],
         "metakv": ["s4r", "standard", "cpu_offload"],
+        "kvsquared": ["beacon", "s4r", "standard", "cpu_offload"],
         "s4r": ["standard", "cpu_offload"],
         "standard": ["cpu_offload"],
         "cpu_offload": [],

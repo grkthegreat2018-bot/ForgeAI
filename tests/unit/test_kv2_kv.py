@@ -239,3 +239,150 @@ def test_compress_kv_with_activation_replay_end_to_end():
                         compression_ratio=0.5, keep_tail=8,
                         top_ratio=0.5, replay_fn=replay)
     assert torch.equal(again[2], pos)
+
+
+def test_kvsquared_registry_init_and_decode_live():
+    from forge.engine.kv_backend import build_kv_cache
+
+    cache = build_kv_cache("kvsquared", budget=16, obs_window=4)
+    cache.init(n_heads=4, head_dim=8, n_kv_heads=2, max_seq_len=128,
+               device="cpu", dtype=torch.float32)
+    assert cache.decode_live is True
+    assert cache.compact_over == 20
+    assert hasattr(cache, "compact_past_kv")
+
+
+def test_kvsquared_compact_past_kv_shared_positions_and_passthrough():
+    cache = KVSquaredKVCache(budget=12, obs_window=3,
+                             n_kv_heads=1, head_dim=4,
+                             device="cpu", dtype=torch.float32)
+    cache.init(n_heads=1, head_dim=4, n_kv_heads=1, max_seq_len=64,
+               device="cpu", dtype=torch.float32)
+    T = 30
+    pos_values = torch.arange(T, dtype=torch.float32).view(1, 1, T, 1)
+    pos_values = pos_values.expand(1, 1, T, 4).contiguous()
+    k1 = pos_values.clone()
+    k2 = pos_values.clone()
+    v1 = torch.randn_like(k1)
+    v2 = torch.randn_like(k2)
+    conv_state = {"conv": torch.zeros(3)}
+    past = [(k1, v1), None, conv_state, (k2, v2)]
+
+    out = cache.compact_past_kv(past)
+    assert isinstance(out, list)
+    assert out[1] is None and out[2] is conv_state
+    len1 = out[0][0].shape[-2]
+    len2 = out[3][0].shape[-2]
+    assert 0 < len1 == len2 <= 12
+    # The exact same original positions survived in both attention layers:
+    # shared-position eviction is what keeps hybrid cache semantics coherent.
+    assert torch.equal(out[0][0][0, 0, :, 0], out[3][0][0, 0, :, 0])
+    assert (out[0][0][0, 0, 1:, 0] > out[0][0][0, 0, :-1, 0]).all()
+
+
+def _tiny_capture_model():
+    from forge.config import get_config
+    from forge.model_loader import ConfigurableResearchLLM
+
+    cfg = get_config("forgelm_tiny")
+    cfg.vocab_size = 256
+    cfg.device = "cpu"
+    cfg.dtype = "float32"
+    old = torch.get_default_dtype()
+    torch.set_default_dtype(torch.float32)
+    try:
+        model = ConfigurableResearchLLM(cfg)
+    finally:
+        torch.set_default_dtype(old)
+    model.eval()
+    return model
+
+
+def test_attention_activation_capture_builds_exact_replay():
+    from forge.engine.kv.kv2_kv import KV2ActivationCapture
+
+    torch.manual_seed(11)
+    model = _tiny_capture_model()
+    attn_mod = model.blocks[2].attn  # the one attention layer in forgelm_tiny
+    with torch.no_grad():
+        attn_mod.q_norm.weight.mul_(1.37)
+    attn_mod._qk_norm_identity = False
+
+    capture = KV2ActivationCapture(model, store_device="cpu")
+    assert capture.start() is True
+    ids = torch.randint(0, 256, (1, 18))
+    with torch.no_grad():
+        out = model(ids, use_cache=True)
+    capture.close()
+    past = out[2]
+    replays, meta = capture.build_replays(past)
+    assert set(replays) == {2}
+    assert meta["mismatches"] == []
+
+    acts = capture.activations()[2]
+    pos = torch.tensor([2, 11])
+    got = replays[2](pos)[0]
+
+    # Independent query-regeneration reference: projection -> qk-norm ->
+    # RoPE -> scaled dot-product against the cached post-RoPE keys.
+    sel = acts[:, pos, :]
+    q = attn_mod.q_proj(sel)
+    B, S, _ = q.shape
+    q = q.view(B, S, attn_mod.n_heads, attn_mod.head_dim).transpose(1, 2)
+    q = attn_mod.q_norm(q)
+    pos_ids = pos.view(1, -1).expand(B, -1)
+    q = attn_mod.rope(q, position_ids=pos_ids)
+    k, _v = past[2]
+    if k.shape[1] != attn_mod.n_heads:
+        k = k.repeat_interleave(attn_mod.n_heads // k.shape[1], dim=1)
+    logits = (q.float() @ k.float().transpose(-1, -2)) / (attn_mod.head_dim ** 0.5)
+    causal = torch.arange(k.shape[-2])[None, :] <= pos[:, None]
+    logits = logits.masked_fill(~causal[None, None], float("-inf"))
+    ref = logits.softmax(dim=-1)
+    assert torch.allclose(got, ref, atol=1e-5)
+
+
+def test_engine_prefill_wires_activation_replay_into_kvsquared():
+    from unittest.mock import MagicMock
+
+    from forge.engine.forge_engine import ForgeEngine
+    from forge.engine.kv_backend import build_kv_cache
+
+    torch.manual_seed(12)
+    model = _tiny_capture_model()
+    tok = MagicMock()
+    tok.eos_token_id = 0
+    eng = ForgeEngine(model, tok, device="cpu")
+    cache = build_kv_cache("kvsquared", budget=8, obs_window=2)
+    cache.init(n_heads=4, head_dim=32, n_kv_heads=2, max_seq_len=128,
+               device="cpu", dtype=torch.float32)
+    eng.kv_cache = cache
+
+    ids = torch.randint(0, 256, (1, 20))
+    _logits, past = eng._prefill(ids)
+    assert past[2][0].shape[-2] <= 8
+    assert cache.stage2_compactions == 1
+    assert cache.info()["stage2_reconstruction"] is False  # one-shot capture consumed
+
+
+def test_engine_chunked_prefill_wires_activation_replay_into_kvsquared():
+    from unittest.mock import MagicMock
+
+    from forge.engine.forge_engine import ForgeEngine
+    from forge.engine.kv_backend import build_kv_cache
+
+    torch.manual_seed(13)
+    model = _tiny_capture_model()
+    tok = MagicMock()
+    tok.eos_token_id = 0
+    eng = ForgeEngine(model, tok, device="cpu")
+    cache = build_kv_cache("kvsquared", budget=8, obs_window=2)
+    cache.init(n_heads=4, head_dim=32, n_kv_heads=2, max_seq_len=128,
+               device="cpu", dtype=torch.float32)
+    eng.kv_cache = cache
+
+    ids = torch.randint(0, 256, (1, 20))
+    _logits, past = eng._chunked_prefill(ids, chunk_size=7)
+    assert past[2][0].shape[-2] <= 8
+    assert cache.stage2_compactions == 1
+    assert cache.info()["stage2_reconstruction"] is False

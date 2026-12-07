@@ -1332,3 +1332,24 @@ collectives; Volta dropped from cu128/129 binaries. **Triton 3.9.0**
 Yield this round: solid but incremental — CHALICE/EvoReasoner/MCP/
 MoE-theory are the keepers; the rest is context. **Discovery surface is
 now ~95% mapped; remaining value is in conversion, not more sweeps.**
+
+## Targeted verification — 2026-12-06: Ark + fla 0.6.1
+
+Search terms exhausted:
+- `arXiv 2612.06276 Ark attention recurrent memory router NVIDIA Albert Gu github goombalab ark`
+- `github goombalab ark per-token attention recurrent router`
+- `fla flash-linear-attention 0.6.1 release PGDN PKDA OSDN GKA CAT YOCO dynamic short conv GSA2 MoBA`
+
+Sites visited:
+- https://arxiv.org/abs/2612.06276
+- https://arxiv.org/html/2612.06276
+- https://github.com/goombalab/ark
+- https://github.com/goombalab
+- https://github.com/fla-org/flash-linear-attention/releases
+- https://pypi.org/project/flash-linear-attention/0.6.1/
+
+Findings:
+- Ark (`Not Every Token Deserves Softmax`, arXiv:2612.06276) routes each token independently per layer/KV-group into exact softmax KV memory or fixed-size linear recurrent state; every query reads both memories. The router is trained to preserve full decayed softmax attention under a per-sequence compression target. Claims: ~90% less memory than Transformer, 25-53% less than GLA/GDN hybrids, 1.8x faster than GLA hybrid and 3.8x faster than FlashAttention-4 at 64K for 2B.
+- The paper says code is at https://github.com/goombalab/ark, but the repository currently exists and is empty. Treat the release claim as unverified.
+- ForgeAI port implication: Ark is architectural write-time routing, not a drop-in KV eviction strategy. Port-first path should add a zero-init/attention-biased router, retain all tokens in KV initially, and use recurrent/GDN2 readout only after bit-exact checkpoint loading is proven. Training needs sampled-query distillation plus pooled compression pressure.
+- fla 0.6.1 was released 2026-12-03. Relevant additions since installed 0.5.2 include GDN2 backend registration, dynamic short convolution, GSA2/Oja2, GKA, CAT, YOCO, PGDN/PKDA (0.6.0), and MoBA/FlashMoBA (0.5.0). PyPI declares `transformers >=5.6.2,<6`, so the existing transformers-4 blocker remains decisive.

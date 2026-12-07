@@ -4633,3 +4633,21 @@ prefill activations are captured. 15/15 tests. Engine wiring still needed:
 capture per-layer input activations at prefill (CaptureKVCache already has
 the storage concept), pass w_q per layer, optional rope_fn. Then needle
 benchmark vs snapkv at 2-10% budgets.
+
+---
+
+## 2026-12-06 — KV2 live engine wiring completed
+
+Implemented and validated:
+- `KVSquaredKVCache.init()` + live `compact_past_kv()` bridge; registry now marks `kvsquared` decode-live.
+- Multi-layer shared-position eviction; hybrid conv/SSM entries pass through untouched.
+- Zero-cost stage-2 activation replay: temporary prefill hooks capture attention inputs; exact query regeneration handles fused/plain q projections, qk-norm, RoPE absolute positions, GQA expansion, causal masking, and attention scale.
+- Normal and chunked prefill both install one-shot capture. Replay is consumed on first compaction and freed; later compactions honestly fall back to KeyDiff-only scoring.
+- Mixed-memory default: pinned CPU activation capture, default cap 2GB. Env: `FORGE_KV2_ACT_CAPTURE=cpu|gpu|off`, `FORGE_KV2_ACT_MAX_MB`.
+- Fixed real bug in `eviction_keep_mask`: protected tail was added on top of scored-region survivors, overshooting budget (target 12 produced 14). Tail is now part of survivor budget.
+- Focused tests: `tests/unit/test_kv2_kv.py` + `test_r60_kv.py` 38/38; engine/LMCache/RSI adjacent tests 88/88.
+
+Next high-value steps:
+1. Finish full unit validation; commit and push.
+2. Benchmark KV2 vs SnapKV needle retrieval at 2-10% budgets on real checkpoint before promoting defaults.
+3. Ark port-first design/test after KV2 numbers are known.

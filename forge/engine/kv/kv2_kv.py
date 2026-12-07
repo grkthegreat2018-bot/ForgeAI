@@ -50,8 +50,12 @@ Usage:
 
 from __future__ import annotations
 
+import logging
+
 import torch
 import torch.nn.functional as F
+
+logger = logging.getLogger(__name__)
 
 
 def keydiff_scores(keys: torch.Tensor) -> torch.Tensor:
@@ -155,68 +159,350 @@ def aggregate_reconstruction(attns: list[torch.Tensor],
 
 def eviction_keep_mask(final_scores: torch.Tensor, compression_ratio: float,
                        keep_tail: int) -> torch.Tensor:
-    """Boolean keep mask: top (1-ratio) by score, plus the last `keep_tail`
-    positions unconditionally (recent tokens are structurally important)."""
+    """Boolean keep mask: exactly ~(1-ratio) survivors, tail included.
+
+    The tail is part of the survivor budget, not an additional unbudgeted
+    allocation: scoring ``(L-tail)*(1-ratio)`` positions separately would
+    overshoot the requested budget whenever the tail is protected.
+    """
     L = final_scores.shape[-1]
     keep_mask = torch.zeros(L, dtype=torch.bool, device=final_scores.device)
-    if keep_tail > 0:
-        keep_mask[max(0, L - keep_tail):] = True
-    n_keep = max(int(round(L * (1 - compression_ratio))), 1)
-    n_scored = max(int(round((L - keep_tail) * (1 - compression_ratio))), 1) \
-        if keep_tail < L else 0
-    n_scored = max(n_scored, n_keep - keep_mask.sum().item())
-    region = final_scores[:max(0, L - keep_tail)] if keep_tail else final_scores
-    if region.numel() > 0 and n_scored > 0:
-        n_scored = min(n_scored, region.numel())
-        top = region.topk(n_scored).indices
+    n_tail = min(max(int(keep_tail), 0), L)
+    if n_tail:
+        keep_mask[L - n_tail:] = True
+    n_keep = min(L, max(int(round(L * (1 - compression_ratio))), 1))
+    n_slots = max(n_keep - int(keep_mask.sum().item()), 0)
+    region = final_scores[:L - n_tail] if n_tail else final_scores
+    if region.numel() > 0 and n_slots > 0:
+        n_slots = min(n_slots, region.numel())
+        top = region.topk(n_slots).indices
         keep_mask[top] = True
     return keep_mask
 
 
-def activation_replay_fn(acts: torch.Tensor, w_q: torch.Tensor,
+def activation_replay_fn(acts: torch.Tensor, w_q: torch.Tensor | None,
                          keys: torch.Tensor, n_heads: int,
-                         head_dim: int, rope_fn=None):
+                         head_dim: int, rope_fn=None,
+                         q_proj_fn=None, q_transform=None):
     """Build a stage-2 replay_fn from stored layer-input activations.
 
     Novel composition (directive C): KV² reconstruction + CaptureKV-style
     activation caching. The paper replays selected positions through the
     model with a forward pass to regenerate their queries; when layer-input
     activations were captured during prefill, the same queries regenerate
-    EXACTLY as q = act @ w_q.T — zero forward-pass cost, bit-identical
-    result up to numerics.
+    without paying another model forward — either exactly as
+    ``q = act @ w_q.T`` or through ``q_proj_fn`` (which preserves fused-QKV,
+    LoRA, and quantized-projection semantics).
 
     acts:  [B, L, d_model] input activations of THIS layer, captured at
            prefill (the same tensor CaptureKVCache stores).
     w_q:   query projection weight [n_heads*head_dim, d_model] (nn.Linear
-           layout — applied as acts @ w_q.T).
+           layout — applied as acts @ w_q.T). Optional when q_proj_fn is set.
     keys:  [B, H_kv, L, head_dim] cached (post-RoPE) keys for this layer.
-    rope_fn(q, positions) -> q: optional RoPE applier for the regenerated
-           queries, positions [S]. Without it scores are unrotated —
-           honest approximation, documented in the module docstring.
+    rope_fn(q, positions) -> q: legacy optional RoPE applier for the
+           regenerated queries, positions [S].
+    q_proj_fn(sel) -> projected q: optional exact projection callback for
+           selected activations, sel [B, S, d_model] -> [B, S, H*hd].
+    q_transform(q, positions) -> q: optional exact post-projection transform
+           (qk-norm + RoPE + attention scale). Takes precedence over rope_fn.
+           Without either transform scores are unrotated — an honest
+           approximation, documented in the module docstring.
     Returns replay_fn(positions) -> [attn] with attn [B, H, S, L],
     causal-masked exactly as the original forward was.
     """
-    d_model = acts.shape[-1]
+    if q_proj_fn is None and w_q is None:
+        raise ValueError("activation_replay_fn requires w_q or q_proj_fn")
 
     def replay(positions: torch.Tensor) -> list[torch.Tensor]:
         pos = positions.to(acts.device)
         sel = acts[:, pos, :]                                  # [B, S, d]
-        q = sel @ w_q.T.to(acts.dtype)                         # [B, S, H*hd]
+        if q_proj_fn is not None:
+            q = q_proj_fn(sel)                                 # [B, S, H*hd]
+        else:
+            q = sel @ w_q.T.to(acts.dtype)                     # [B, S, H*hd]
         B, S, _ = q.shape
         q = q.view(B, S, n_heads, head_dim).transpose(1, 2)    # [B, H, S, hd]
-        if rope_fn is not None:
+        if q_transform is not None:
+            q = q_transform(q, pos)
+        elif rope_fn is not None:
             q = rope_fn(q, pos)
         k = keys.float()                                       # [B, H_kv, L, hd]
         if k.shape[1] != n_heads:
             k = k.repeat_interleave(n_heads // k.shape[1], dim=1)
-        attn = (q.float() @ k.transpose(-1, -2)) / (head_dim ** 0.5)
+        attn = (q.float() @ k.transpose(-1, -2).float()) / (head_dim ** 0.5)
         # causal mask: query at pos p attends only to cache positions <= p
         L = k.shape[2]
-        causal = torch.arange(L, device=attn.device)[None, :] <= pos[:, None]
+        causal = torch.arange(L, device=attn.device)[None, :] <= pos[:, None].to(attn.device)
         attn = attn.masked_fill(~causal[None, None], float("-inf"))
         return [attn.softmax(dim=-1)]
 
     return replay
+
+
+def iter_kv2_attention_modules(model):
+    """Yield ``(block_index, attention_module)`` pairs KV² can replay.
+
+    The duck-type contract is deliberately narrow: a q projection (plain or
+    fused-QKV) plus n_heads/head_dim metadata. Conv/Mamba/GDN side-path
+    modules fail the check and are ignored, exactly as their non-KV entries
+    are ignored by ``compact_past_kv``.
+    """
+    for idx, block in enumerate(getattr(model, "blocks", []) or []):
+        attn = getattr(block, "attn", None)
+        if attn is None:
+            continue
+        if not all(hasattr(attn, a) for a in ("n_heads", "head_dim")):
+            continue
+        has_plain_q = hasattr(attn, "q_proj")
+        has_fused_q = (getattr(attn, "_fused_qkv", False)
+                       and hasattr(attn, "qkv_proj"))
+        if has_plain_q or has_fused_q:
+            yield idx, attn
+
+
+class KV2ActivationCapture:
+    """Temporary prefill hooks capturing attention-layer input activations.
+
+    The capture is opt-in and one-shot: the engine installs it only when a
+    prompt is already long enough to require KV² eviction. ``store_device``
+    is normally ``"cpu"`` (pinned-host offload, the mixed-memory default on
+    the 12GB RTX 5070); ``"gpu"`` keeps references on-device for maximum
+    speed at the cost of a large transient VRAM spike.
+
+    CPU offload is asynchronous: hooks enqueue non-blocking copies into
+    pinned memory and ``build_replays`` performs one end-of-prefill CUDA
+    synchronize before reading them. There is no per-layer host sync in the
+    prefill hot path.
+    """
+
+    def __init__(self, model, store_device: str = "cpu",
+                 max_bytes: int | None = None, prompt_tokens: int = 0):
+        self.model = model
+        self.store_device = store_device
+        self.max_bytes = max_bytes
+        self.prompt_tokens = prompt_tokens
+        self._modules = dict(iter_kv2_attention_modules(model))
+        self._handles = []
+        self._parts: dict[int, list[torch.Tensor]] = {
+            i: [] for i in self._modules}
+        self._input_meta: dict[int, tuple[torch.device, torch.dtype]] = {}
+        self.skip_reason: str | None = None
+        self.started = False
+
+    def _estimated_bytes(self) -> int:
+        if not self.prompt_tokens:
+            return 0
+        total = 0
+        for attn in self._modules.values():
+            d_model = getattr(getattr(attn, "q_proj", None), "in_features", None)
+            if d_model is None:
+                d_model = getattr(getattr(attn, "qkv_proj", None), "d_model", 0)
+            dtype = getattr(getattr(attn, "q_proj", None), "weight", None)
+            if torch.is_tensor(dtype):
+                itemsize = dtype.dtype.itemsize
+            else:
+                w = getattr(getattr(attn, "qkv_proj", None), "weight", None)
+                itemsize = w.dtype.itemsize if torch.is_tensor(w) else 2
+            total += int(self.prompt_tokens) * int(d_model) * int(itemsize)
+        return total
+
+    def start(self) -> bool:
+        if self.started:
+            return bool(self._handles)
+        self.started = True
+        if not self._modules:
+            self.skip_reason = "no replay-capable attention layers"
+            return False
+        est = self._estimated_bytes()
+        if self.max_bytes is not None and est > self.max_bytes:
+            self.skip_reason = (
+                f"activation capture estimate {est / 1e6:.0f}MB exceeds "
+                f"cap {self.max_bytes / 1e6:.0f}MB")
+            return False
+        for layer_idx, attn in self._modules.items():
+            self._handles.append(attn.register_forward_hook(
+                self._make_hook(layer_idx)))
+        return True
+
+    def _make_hook(self, layer_idx: int):
+        def hook(_module, inputs, _output):
+            if not inputs or not torch.is_tensor(inputs[0]) or inputs[0].dim() != 3:
+                return
+            x = inputs[0]
+            self._input_meta.setdefault(layer_idx, (x.device, x.dtype))
+            if self.store_device == "gpu":
+                stored = x.detach()
+            elif x.device.type == "cpu":
+                stored = x.detach()
+            else:
+                try:
+                    stored = torch.empty(tuple(x.shape), dtype=x.dtype,
+                                         device="cpu", pin_memory=True)
+                    stored.copy_(x, non_blocking=True)
+                except RuntimeError:
+                    # Pinned allocation failure must not break prefill; an
+                    # ordinary blocking CPU copy is slower but correct.
+                    stored = x.detach().cpu()
+            self._parts[layer_idx].append(stored)
+        return hook
+
+    def close(self):
+        for h in self._handles:
+            h.remove()
+        self._handles = []
+
+    def _synchronize_copies(self):
+        devices = {dev for dev, _dt in self._input_meta.values()
+                   if dev.type == "cuda"}
+        for dev in devices:
+            torch.cuda.synchronize(dev)
+
+    def activations(self) -> dict[int, torch.Tensor]:
+        self._synchronize_copies()
+        out = {}
+        for layer_idx, parts in self._parts.items():
+            if not parts:
+                continue
+            out[layer_idx] = parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
+        return out
+
+    @staticmethod
+    def _q_projection(attn, input_device: torch.device,
+                      input_dtype: torch.dtype):
+        def project(sel: torch.Tensor) -> torch.Tensor:
+            x = sel.to(device=input_device, dtype=input_dtype)
+            if getattr(attn, "_fused_qkv", False) and hasattr(attn, "qkv_proj"):
+                parts = attn.qkv_proj(x)
+                return parts[0] if isinstance(parts, (tuple, list)) else parts
+            return attn.q_proj(x)
+        return project
+
+    @staticmethod
+    def _q_transform(attn):
+        def transform(q: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+            if getattr(attn, "use_qk_norm", False) and not getattr(
+                    attn, "_qk_norm_identity", True):
+                q = attn.q_norm(q)
+            if getattr(attn, "use_rope", False) and getattr(attn, "rope", None) is not None:
+                pos_ids = positions.to(device=q.device, dtype=torch.long).view(1, -1)
+                pos_ids = pos_ids.expand(q.shape[0], -1)
+                q = attn.rope(q, position_ids=pos_ids)
+            scale = getattr(attn, "_attn_scale", None)
+            if scale is not None:
+                q = q * (scale * attn.head_dim ** 0.5)
+            return q
+        return transform
+
+    def build_replays(self, past_kv):
+        """Build per-layer replay callbacks and validate length alignment.
+
+        Returns ``(replays, meta)``. Partial/misaligned layers are reported
+        in ``meta['mismatches']``; callers decide whether reconstruction is
+        valid (the cache uses it only when every attention entry in the
+        compacted length group has a replay).
+        """
+        self.close()
+        acts_by_layer = self.activations()
+        replays = {}
+        mismatches = []
+        seq_len = 0
+        capture_bytes = 0
+        for layer_idx, acts in acts_by_layer.items():
+            capture_bytes += acts.numel() * acts.element_size()
+            seq_len = max(seq_len, acts.shape[1])
+            entry = (past_kv[layer_idx]
+                     if isinstance(past_kv, (list, tuple)) and layer_idx < len(past_kv)
+                     else None)
+            if not (isinstance(entry, tuple) and len(entry) == 2
+                    and torch.is_tensor(entry[0])):
+                mismatches.append((layer_idx, "no KV tuple"))
+                continue
+            keys = entry[0]
+            if acts.shape[1] != keys.shape[-2]:
+                mismatches.append(
+                    (layer_idx, f"activation length {acts.shape[1]} != kv length {keys.shape[-2]}"))
+                continue
+            meta = self._input_meta.get(layer_idx)
+            if meta is None:
+                mismatches.append((layer_idx, "missing input device metadata"))
+                continue
+            attn = self._modules[layer_idx]
+            input_device, input_dtype = meta
+            replays[layer_idx] = activation_replay_fn(
+                acts, None, keys,
+                n_heads=attn.n_heads, head_dim=attn.head_dim,
+                q_proj_fn=self._q_projection(attn, input_device, input_dtype),
+                q_transform=self._q_transform(attn))
+        meta_out = {
+            "layers": sorted(replays),
+            "attention_layers": sorted(self._modules),
+            "seq_len": seq_len,
+            "mismatches": mismatches,
+            "store_device": self.store_device,
+            "capture_bytes": capture_bytes,
+        }
+        return replays, meta_out
+
+
+def compress_kv_shared(entries: list[tuple[int, torch.Tensor, torch.Tensor]],
+                       compression_ratio: float, chunk_size: int = 4096,
+                       top_ratio: float | None = None, keep_tail: int = 128,
+                       replay_fns: dict[int, object] | None = None,
+                       adaptive: bool = False):
+    """KV² compression with one survivor set shared across attention layers.
+
+    ``entries`` is a list of ``(layer_index, keys, values)`` whose K/V tensors
+    all have the same sequence length. Returns
+    ``(compressed_entries, keep_positions, used_reconstruction)``.
+    Reconstruction scores are averaged over layers and heads, matching the
+    dense shared-cache constraint documented at module scope. If any layer
+    lacks a replay callback, reconstruction is disabled wholesale rather
+    than silently mixing two scoring semantics.
+    """
+    if not entries:
+        return [], torch.empty(0, dtype=torch.long), False
+    first = entries[0][1]
+    L = first.shape[-2]
+    device = first.device
+    target = max(int(round(L * (1 - compression_ratio))), 1)
+    if compression_ratio <= 0.0 or L <= target:
+        pos = torch.arange(L, device=device)
+        return entries, pos, False
+
+    proxies = [keydiff_scores(k).float().mean(dim=(0, 1))
+               for _idx, k, _v in entries]
+    proxy_shared = torch.stack(proxies).mean(dim=0)
+    ratio = top_ratio if top_ratio is not None else 1 - compression_ratio
+    ratios = (entropy_adaptive_ratios(proxy_shared, chunk_size, ratio)
+              if adaptive else ratio)
+    positions = select_positions(proxy_shared, chunk_size, ratios)
+
+    complete_replay = (replay_fns is not None
+                       and all(idx in replay_fns for idx, _k, _v in entries))
+    if replay_fns is not None and not complete_replay:
+        logger.warning("KV2 activation replay coverage is partial; using "
+                       "KeyDiff-only scoring for this compaction")
+    final_scores = None
+    used_replay = False
+    if complete_replay and positions.numel() > 0:
+        try:
+            recon_scores = []
+            for idx, _k, _v in entries:
+                attns = replay_fns[idx](positions)
+                recon_scores.append(aggregate_reconstruction(attns, L))
+            final_scores = torch.stack(recon_scores).mean(dim=0)
+            used_replay = True
+        except Exception as e:  # eviction must still happen — degrade honestly
+            logger.warning("KV2 activation replay failed; falling back to "
+                           "KeyDiff-only scoring: %s", e)
+    if final_scores is None:
+        final_scores = proxy_shared
+
+    mask = eviction_keep_mask(final_scores, compression_ratio, keep_tail)
+    keep_pos = mask.nonzero(as_tuple=True)[0]
+    compressed = [(idx, k[:, :, keep_pos], v[:, :, keep_pos])
+                  for idx, k, v in entries]
+    return compressed, keep_pos, used_replay
 
 
 def compress_kv(keys: torch.Tensor, values: torch.Tensor,
@@ -231,7 +517,7 @@ def compress_kv(keys: torch.Tensor, values: torch.Tensor,
     enables stage 2; without it this is the paper's KeyDiff-only ablation.
     """
     B, H, L, D = keys.shape
-    if compression_ratio <= 0.0 or L <= max(int(round(L * (1 - compression_ratio))), 1) + keep_tail:
+    if compression_ratio <= 0.0 or L <= max(int(round(L * (1 - compression_ratio))), 1):
         pos = torch.arange(L, device=keys.device)
         return keys, values, pos
 
@@ -252,13 +538,23 @@ def compress_kv(keys: torch.Tensor, values: torch.Tensor,
     return (keys[:, :, keep_pos], values[:, :, keep_pos], keep_pos)
 
 
-class KVSquaredKVCache:
-    """Online-cache wrapper: dense buffering with KV² eviction at capacity.
+def _is_kv_entry(entry) -> bool:
+    """True for attention-layer ``(k, v)`` tensor tuples."""
+    return (isinstance(entry, tuple) and len(entry) == 2
+            and torch.is_tensor(entry[0]) and torch.is_tensor(entry[1])
+            and entry[0].dim() >= 3 and entry[0].shape == entry[1].shape)
 
-    Same lifecycle as SnapKVCache. When the cache exceeds
-    budget + obs_window, the two-stage compressor chooses survivors.
-    ``replay_fn`` (positions -> per-layer attn list) is optional and
-    engine-injected; without it eviction uses the KeyDiff proxy alone.
+
+class KVSquaredKVCache:
+    """Online-cache wrapper plus live decode bridge for KV² eviction.
+
+    Same lifecycle as SnapKVCache on the classic append/get path. When the
+    cache exceeds budget + obs_window, the two-stage compressor chooses
+    survivors. ``replay_fn`` (positions -> per-layer attn list) is optional
+    for that single-layer path; the live ``compact_past_kv`` path instead
+    accepts per-layer activation replay callbacks through
+    ``set_activation_replays`` and compresses all attention layers with one
+    shared survivor set.
     """
 
     def __init__(self, budget: int = 512, compression_ratio: float = 0.5,
@@ -278,10 +574,54 @@ class KVSquaredKVCache:
         self.dtype = dtype
         self.replay_fn = None
         self.max_capacity = budget + obs_window
+        self.compact_over = self.max_capacity
+        self.max_seq_len = 0
 
         self.k_cache = None
         self.v_cache = None
         self.seq_len = 0
+        self.evictions = 0
+        self.stage2_compactions = 0
+        self.last_keep_positions = None
+        self._activation_replays = {}
+        self._activation_replay_len = 0
+        self._activation_replay_meta = {}
+
+    def init(self, n_heads: int, head_dim: int, n_kv_heads: int,
+             max_seq_len: int, device: str, dtype: torch.dtype):
+        """KVCacheStrategy geometry hook used by ``build_kv_cache`` users."""
+        self.n_kv = n_kv_heads
+        self.head_dim = head_dim
+        self.device = device
+        self.dtype = dtype
+        self.max_seq_len = max_seq_len
+        self.budget = max(1, min(self.budget, max_seq_len))
+        self.obs_window = max(0, min(self.obs_window, max_seq_len))
+        self.max_capacity = self.budget + self.obs_window
+        self.compact_over = self.max_capacity
+        self.clear()
+
+    def set_activation_replays(self, replays: dict[int, object], seq_len: int,
+                               meta: dict | None = None):
+        """Install one-shot prefill reconstruction callbacks.
+
+        The callbacks are valid only while the live cache still has the
+        uncompacted prefill length ``seq_len``. They are consumed and freed
+        on the first compaction so generated tokens never use stale position
+        semantics; later compactions use the KeyDiff proxy.
+        """
+        self._activation_replays = dict(replays or {})
+        self._activation_replay_len = int(seq_len)
+        self._activation_replay_meta = dict(meta or {})
+
+    def clear_activation_replays(self):
+        self._activation_replays = {}
+        self._activation_replay_len = 0
+        self._activation_replay_meta = {}
+
+    @property
+    def activation_replay_pending(self) -> bool:
+        return bool(self._activation_replays)
 
     def _ensure_buffer(self, B: int, T: int, dtype: torch.dtype):
         needed = max(self.max_capacity + T, self.seq_len + T)
@@ -327,8 +667,66 @@ class KVSquaredKVCache:
         self.k_cache[:, :, :n] = k
         self.v_cache[:, :, :n] = v
         self.seq_len = n
+        self.evictions += 1
+        self.last_keep_positions = keep
 
-    def get(self) -> tuple[torch.Tensor, torch.Tensor]:
+    def compact_past_kv(self, past_kv, **kw):
+        """Compact live per-layer ``presents`` with shared KV² survivors.
+
+        Only attention-layer ``(k, v)`` tuples are touched; hybrid conv/SSM
+        state entries pass through by identity. Entries are grouped by
+        sequence length (normally one group). Within each group, KeyDiff
+        proxies select the reconstruction queries from layer-averaged scores,
+        activation replay — when valid for every layer in the group — scores
+        cache positions, and one shared keep set slices every layer.
+        """
+        if not isinstance(past_kv, (list, tuple)):
+            return past_kv
+        groups: dict[int, list[tuple[int, torch.Tensor, torch.Tensor]]] = {}
+        for layer_idx, entry in enumerate(past_kv):
+            if _is_kv_entry(entry):
+                k, v = entry
+                groups.setdefault(k.shape[-2], []).append((layer_idx, k, v))
+        if not groups:
+            return past_kv
+
+        out = list(past_kv)
+        changed = False
+        for seq_len, entries in groups.items():
+            if seq_len <= self.budget:
+                continue
+            ratio = (seq_len - self.budget) / seq_len
+            replay_fns = None
+            if (self._activation_replays
+                    and self._activation_replay_len == seq_len
+                    and all(idx in self._activation_replays
+                            for idx, _k, _v in entries)):
+                replay_fns = self._activation_replays
+            compressed, keep, used_replay = compress_kv_shared(
+                entries,
+                compression_ratio=ratio,
+                chunk_size=self.chunk_size,
+                top_ratio=self.top_ratio,
+                keep_tail=self.obs_window,
+                replay_fns=replay_fns,
+                adaptive=self.adaptive,
+            )
+            for layer_idx, k_out, v_out in compressed:
+                out[layer_idx] = (k_out, v_out)
+            self.evictions += 1
+            self.last_keep_positions = keep
+            if used_replay:
+                self.stage2_compactions += 1
+            changed = True
+
+        # One-shot semantics: either the capture was consumed above or it
+        # failed validation. Free it in both cases — regenerated tokens must
+        # never be scored against stale prefill positions.
+        if changed:
+            self.clear_activation_replays()
+        return type(past_kv)(out) if isinstance(past_kv, tuple) else out
+
+    def get(self, positions=None) -> tuple[torch.Tensor, torch.Tensor]:
         return self.k_cache[:, :, :self.seq_len], self.v_cache[:, :, :self.seq_len]
 
     def get_past_kv(self) -> tuple[torch.Tensor, torch.Tensor] | None:
@@ -340,8 +738,13 @@ class KVSquaredKVCache:
         self.k_cache = None
         self.v_cache = None
         self.seq_len = 0
+        self.evictions = 0
+        self.stage2_compactions = 0
+        self.last_keep_positions = None
+        self.clear_activation_replays()
 
     def info(self) -> dict:
+        replay_pending = bool(self._activation_replays)
         return {
             "type": "kvsquared",
             "budget": self.budget,
@@ -349,7 +752,12 @@ class KVSquaredKVCache:
             "obs_window": self.obs_window,
             "chunk_size": self.chunk_size,
             "adaptive": self.adaptive,
-            "stage2_reconstruction": self.replay_fn is not None,
+            "compact_over": self.compact_over,
+            "stage2_reconstruction": self.replay_fn is not None or replay_pending,
+            "activation_replay_layers": sorted(self._activation_replays),
+            "activation_replay_len": self._activation_replay_len,
+            "stage2_compactions": self.stage2_compactions,
+            "evictions": self.evictions,
             "current_size": self.seq_len,
             "seq_len": self.seq_len,
         }

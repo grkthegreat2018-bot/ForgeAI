@@ -1054,3 +1054,9 @@ kernel site.
 - **Symptom:** the interrupt path in _grpo_train could raise UnboundLocalError for gc while cleaning up, risking a partial orphan candidate write or unreleased CUDA state.
 - **Root Cause:** gc was imported as a function-local name after a branch that already attempted gc.collect(), making Python treat it as local for the whole function.
 - **Resolution:** the cleanup path uses the module-level import consistently; regression test test_stop_requested_grpo_writes_no_orphan_candidate verifies STOP writes no orphan candidate.
+
+## 2026-12-06 — KV2 eviction budget overshoot
+- Symptom: shared live compaction retained more entries than `budget` (example: target 12 retained 14).
+- Root cause: `eviction_keep_mask` scored `(L - keep_tail) * keep_ratio` survivors and then also protected the entire tail, double-counting tail capacity.
+- Fix: tail protection now consumes part of the survivor budget; scored-region top-k fills only remaining slots.
+- Regression coverage: `tests/unit/test_kv2_kv.py::test_kvsquared_compact_past_kv_shared_positions_and_passthrough`; focused KV2/R60 suite 38/38.
