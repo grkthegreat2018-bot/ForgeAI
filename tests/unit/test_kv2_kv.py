@@ -12,11 +12,23 @@ from forge.engine.kv.kv2_kv import (
     activation_replay_fn,
     aggregate_reconstruction,
     compress_kv,
+    compress_kv_shared,
     entropy_adaptive_ratios,
     eviction_keep_mask,
     keydiff_scores,
     select_positions,
+    span_boost_scores,
 )
+
+
+def test_span_boost_lifts_immediate_neighbors_without_reordering_output():
+    scores = torch.tensor([0.1, 0.2, 1.0, 0.2, 0.1, 0.4])
+    boosted = span_boost_scores(scores, radius=1, alpha=0.5)
+    assert boosted.shape == scores.shape
+    assert boosted[1] > scores[1]
+    assert boosted[3] > scores[3]
+    assert boosted[0] == scores[0] + 0.5 * scores[:2].max()
+    assert torch.all(boosted >= scores)
 
 
 def test_keydiff_distinctive_keys_score_higher():
@@ -239,6 +251,27 @@ def test_compress_kv_with_activation_replay_end_to_end():
                         compression_ratio=0.5, keep_tail=8,
                         top_ratio=0.5, replay_fn=replay)
     assert torch.equal(again[2], pos)
+
+
+def test_compress_shared_query_tail_included_when_enabled(monkeypatch):
+    monkeypatch.setenv("FORGE_KV2_QUERY_TAIL", "1")
+    torch.manual_seed(12)
+    L = 32
+    k = torch.randn(1, 1, L, 4)
+    v = torch.randn_like(k)
+    seen = []
+
+    def replay(positions):
+        seen.append(positions.clone())
+        attn = torch.full((1, 1, positions.numel(), L), 1.0 / L)
+        return [attn]
+
+    compress_kv_shared([(0, k, v)], compression_ratio=0.5,
+                       keep_tail=4, replay_fns={0: replay})
+    assert seen
+    all_positions = torch.cat(seen).tolist()
+    for pos in range(L - 4, L):
+        assert pos in all_positions
 
 
 def test_kvsquared_registry_init_and_decode_live():

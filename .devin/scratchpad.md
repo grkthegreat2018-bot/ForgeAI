@@ -4684,3 +4684,10 @@ Next high-value steps:
 - SnapKV and KV2 now cache the small exact prefill-importance vector from the first activation-replay compaction, release the large replay closures, and gather that vector through `_forge_positions` on later compactions. Generated positions outside prefill receive maximum exact-score priority rather than being falsified by stale replay.
 - Regression coverage: repeated-compaction tests for both SnapKV and KV2 verify needle survival through compressed-slot remapping; focused suites 27/27 passed.
 - Needle instrumentation now separates whole-needle survival from approximate passkey-token survival. At ctx1024/depth0.5/budget10% first compaction retained 16/18 needle tokens but only 3/5 (SnapKV) or 4/5 (KV2) passkey tokens, showing initial contiguous-span preservation is the dominant quality failure.
+
+## 2026-12-07 span-aware KV retrieval results
+- Added contiguous-span eviction prior (`FORGE_KV_SPAN_RADIUS=1`, alpha .35 default) and KV2 terminal-query/reconstruction blend (`FORGE_KV2_QUERY_TAIL=1`, weight .65 default). Both are env-disableable.
+- Corrected needle passkey-span accounting for BPE leading-space merge (`ĠK`); added first/final survivor telemetry.
+- ctx1024 grid, depth .1/.5/.9, budgets 2/5/10%, span+query-tail enabled: SnapKV 5/9 hits (3/3 at 5%, 2/3 at 10%); KV2 3/9 (0/3 at 5%, 3/3 at 10%); both 0/3 at 2%. Pre-feature baseline was SnapKV 1/9, KV2 2/9.
+- Negative result: `--query-window 32` reduced hits because filler/query-context attention diluted terminal-question evidence. Keep query width tied to protected tail unless evidence changes.
+- Important residual: cases exist with all passkey tokens retained yet wrong output, so survivor retention is necessary but not sufficient. Investigate attention-position semantics and non-passkey context requirements next.

@@ -2197,9 +2197,20 @@ D:\windsurf\ForgeAI\venv\Scripts\python.exe D:\windsurf\ForgeAI\scripts\bench_lo
   `FORGE_KV2_ACT_CAPTURE=cpu|gpu|off`, cap `FORGE_KV2_ACT_MAX_MB=2048`).
   `snapkv` implements observation-window prefill compression through the
   same functional-cache seam, reusing the KV² capture when available.
-  Eviction survivors keep original RoPE keys; `_forge_logical_len`
-  metadata now carries pre-compaction sequence time across decode so new
-  tokens do not rewind positions. Needle harness:
+  Eviction survivors keep original RoPE keys; `_forge_logical_len` and
+  `_forge_positions` carry pre-compaction sequence time and survivor stream
+  positions across decode so new tokens do not rewind positions. First-pass
+  exact prefill importance is cached as a small vector and gathered through
+  `_forge_positions` on later compactions; generated tokens fall back to
+  KeyDiff rather than stale replay. Copy-retrieval eviction uses a
+  contiguous-span prior by default (`FORGE_KV_SPAN_RADIUS=1`,
+  `FORGE_KV_SPAN_ALPHA=0.35`; set radius 0 to disable). KV² additionally
+  blends broad reconstruction with terminal-query attention by default
+  (`FORGE_KV2_QUERY_TAIL=1`, weight `FORGE_KV2_QUERY_TAIL_WEIGHT=0.65`).
+  ctx1024 needle grid improved to snapkv 5/9 and kvsquared 3/9 hits
+  (5% budget: snapkv 3/3; 10% budget: kvsquared 3/3); 2% remains 0/3.
+  Wider query windows were measured and rejected: `--query-window 32`
+  diluted terminal-question evidence and reduced hits. Needle harness:
   `scripts/bench_kv_needle.py` (JSONL `.devin/kv_needle_results.jsonl`).
   `CudaGraphRunner` dead path removed; `use_spec_attn` flag deleted from
   all six plumbing sites.

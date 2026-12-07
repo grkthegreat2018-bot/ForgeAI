@@ -1085,3 +1085,10 @@ kernel site.
 - Symptom: `test_forge_quant_fused_gemm` passed standalone but failed in broader suites with relative error around 2.8e-4.
 - Root cause: unrelated CUDA tests can leave process-global `torch.backends.cuda.matmul.allow_tf32` enabled; the Triton kernel explicitly uses IEEE fp32 while the torch dequant+matmul fallback inherits the global mode.
 - Resolution: the numerical comparison now saves, disables, and restores matmul TF32 state inside the test. This is test isolation, not a loosened tolerance.
+
+## 2026-12-07 — KV compressed-copy retrieval: token survival was insufficient evidence
+
+- Symptom: SnapKV/KV2 needle failures even when most or all passkey tokens survived first compression; RoPE positions initially rewound after compaction and repeated compactions lost original survivor mapping.
+- Root cause: physical cache slots were treated as logical stream positions, one-shot activation evidence was discarded without preserving its small importance vector, and independent top-k eviction fragmented contiguous multi-token secrets.
+- Fix: `_forge_logical_len`/`_forge_positions` metadata, cached exact prefill importance gathered through original positions, contiguous-span eviction prior, and KV2 terminal-query reconstruction blending.
+- Evidence: focused KV suites 47/47; ctx1024 needle grid improved from SnapKV 1/9 and KV2 2/9 to SnapKV 5/9 and KV2 3/9. Residual failures remain when all passkey tokens survive, so retention is not sufficient proof of retrieval correctness.

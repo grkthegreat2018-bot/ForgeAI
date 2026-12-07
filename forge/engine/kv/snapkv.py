@@ -39,8 +39,10 @@ class SnapKVCache:
 
     def __init__(self, observation_window: int = 128, budget: int = 512,
                  n_kv_heads: int = 2, head_dim: int = 128,
-                 device: str = "cuda", dtype: torch.dtype = torch.bfloat16):
+                 device: str = "cuda", dtype: torch.dtype = torch.bfloat16,
+                 query_window: int | None = None):
         self.obs_window = observation_window
+        self.query_window = query_window
         self.budget = budget
         self.n_kv = n_kv_heads
         self.head_dim = head_dim
@@ -200,26 +202,29 @@ class SnapKVCache:
         ``positions`` maps physical slots in the possibly-compacted cache
         back to original prefill token positions. Replay attention is
         therefore gathered by original position, not by compressed-slot
-        index; generated positions outside the captured prefill receive
-        the maximum exact score so the recent tail is not accidentally
-        evicted by stale evidence.
+        index. Generated positions outside the captured prefill use the
+        key-redundancy proxy; the protected tail, not stale exact evidence,
+        is responsible for retaining recent tokens.
         """
         device = entries[0][1].device
         if positions is None or positions.numel() != seq_len:
             positions = torch.arange(seq_len, device=device)
         else:
             positions = positions.to(device)
+        from forge.engine.kv.kv2_kv import keydiff_scores
+        proxies = [keydiff_scores(k).float().mean(dim=(0, 1))
+                   for _idx, k, _v in entries]
+        fallback = torch.stack(proxies).mean(dim=0)
         if self._prefill_importance is not None:
             full = self._prefill_importance.to(device=device, dtype=torch.float32)
             valid = positions < full.numel()
-            scores = torch.zeros(seq_len, device=device, dtype=torch.float32)
+            scores = fallback.clone()
             if bool(valid.any()):
                 scores[valid] = full[positions[valid]]
-            if bool((~valid).any()):
-                scores[~valid] = float(full.max().item()) if full.numel() else 0.0
             return scores, True
         if replay_fns and replay_len > 0:
-            qpos = torch.arange(max(0, replay_len - self.obs_window), replay_len,
+            qwindow = max(self.obs_window, int(self.query_window or 0))
+            qpos = torch.arange(max(0, replay_len - qwindow), replay_len,
                                 device=device)
             total = None
             for idx, _k, _v in entries:
@@ -231,23 +236,16 @@ class SnapKVCache:
                         f"({qpos.numel()}, {replay_len})")
                 full = attn.float().sum(dim=(0, 1, 2))
                 valid = positions < replay_len
-                layer = torch.zeros(seq_len, device=device, dtype=torch.float32)
+                layer = fallback.clone()
                 if bool(valid.any()):
                     layer[valid] = full[positions[valid]]
-                if bool((~valid).any()):
-                    fill = float(full.max().item()) if full.numel() else 0.0
-                    layer[~valid] = fill
                 total = layer if total is None else total + layer
             return total / len(entries), True
 
         # Honest degradation when prefill attention replay is unavailable:
         # use the key-redundancy proxy rather than pretending zero-filled
-        # SnapKV scores contain information. First compaction normally has
-        # exact replay; later generated-token compactions use this fallback.
-        from forge.engine.kv.kv2_kv import keydiff_scores
-        proxies = [keydiff_scores(k).float().mean(dim=(0, 1))
-                   for _idx, k, _v in entries]
-        return torch.stack(proxies).mean(dim=0), False
+        # SnapKV scores contain information.
+        return fallback, False
 
     def compact_past_kv(self, past_kv, **kw):
         """Compact live per-layer presents with SnapKV survivor positions.
@@ -294,6 +292,9 @@ class SnapKVCache:
                 # much larger activation/replay closures immediately.
                 self._prefill_importance = scores.detach().cpu().clone()
                 self.clear_activation_replays()
+
+            from forge.engine.kv.kv2_kv import env_span_boost
+            scores = env_span_boost(scores)
 
             tail = min(self.obs_window, seq_len)
             cand_end = seq_len - tail

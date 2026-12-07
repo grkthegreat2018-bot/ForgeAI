@@ -51,6 +51,7 @@ Usage:
 from __future__ import annotations
 
 import logging
+import os
 
 import torch
 import torch.nn.functional as F
@@ -178,6 +179,34 @@ def eviction_keep_mask(final_scores: torch.Tensor, compression_ratio: float,
         top = region.topk(n_slots).indices
         keep_mask[top] = True
     return keep_mask
+
+
+def span_boost_scores(scores: torch.Tensor, radius: int = 1,
+                      alpha: float = 0.35) -> torch.Tensor:
+    """Contiguous-span prior for copy-retrieval eviction.
+
+    Independent top-k eviction often keeps most pieces of a multi-token
+    entity while dropping one critical subtoken. A small max-pool lift lets
+    a strong token rescue its immediate neighbors without permanently
+    protecting a fixed prefix/suffix. ``alpha`` is additive so the original
+    importance ordering still breaks ties inside the lifted span.
+    """
+    if radius <= 0 or alpha == 0.0 or scores.numel() == 0:
+        return scores
+    kernel = 2 * int(radius) + 1
+    lifted = F.max_pool1d(scores.view(1, 1, -1), kernel_size=kernel,
+                          stride=1, padding=int(radius)).view(-1)
+    return scores + float(alpha) * lifted
+
+
+def env_span_boost(scores: torch.Tensor) -> torch.Tensor:
+    """Apply the opt-in contiguous-span prior from environment settings."""
+    try:
+        radius = int(os.environ.get("FORGE_KV_SPAN_RADIUS", "1"))
+        alpha = float(os.environ.get("FORGE_KV_SPAN_ALPHA", "0.35"))
+    except ValueError:
+        return scores
+    return span_boost_scores(scores, radius=radius, alpha=alpha)
 
 
 def activation_replay_fn(acts: torch.Tensor, w_q: torch.Tensor | None,
@@ -449,6 +478,7 @@ def compress_kv_shared(entries: list[tuple[int, torch.Tensor, torch.Tensor]],
                        top_ratio: float | None = None, keep_tail: int = 128,
                        replay_fns: dict[int, object] | None = None,
                        adaptive: bool = False,
+                       query_window: int | None = None,
                        cache_positions: torch.Tensor | None = None,
                        cached_scores: torch.Tensor | None = None,
                        return_scores: bool = False):
@@ -485,21 +515,21 @@ def compress_kv_shared(entries: list[tuple[int, torch.Tensor, torch.Tensor]],
     ratios = (entropy_adaptive_ratios(proxy_shared, chunk_size, ratio)
               if adaptive else ratio)
     positions = select_positions(proxy_shared, chunk_size, ratios)
+    query_tail = (os.environ.get("FORGE_KV2_QUERY_TAIL", "1") == "1"
+                  and keep_tail > 0 and L > 0)
 
     final_scores = None
     used_replay = False
     if cached_scores is not None:
         # Exact reconstruction importance over original prefill positions is
         # static. Gather it through `_forge_positions`; positions introduced
-        # after prefill (generated tokens) receive the maximum exact score
-        # because replay cannot falsify them and the tail usually needs them.
+        # after prefill (generated tokens) use the KeyDiff proxy; the
+        # protected tail, not stale exact evidence, retains recent tokens.
         full = cached_scores.to(device=device, dtype=torch.float32)
         valid = cache_pos < full.numel()
-        final_scores = torch.zeros(L, device=device, dtype=torch.float32)
+        final_scores = proxy_shared.clone()
         if bool(valid.any()):
             final_scores[valid] = full[cache_pos[valid]]
-        if bool((~valid).any()):
-            final_scores[~valid] = float(full.max().item()) if full.numel() else 0.0
         used_replay = True
     else:
         complete_replay = (replay_fns is not None
@@ -514,14 +544,38 @@ def compress_kv_shared(entries: list[tuple[int, torch.Tensor, torch.Tensor]],
                     attns = replay_fns[idx](positions)
                     recon_scores.append(aggregate_reconstruction(attns, L))
                 final_scores = torch.stack(recon_scores).mean(dim=0)
+                if query_tail:
+                    # Hybrid KV² objective: broad reconstruction importance
+                    # plus the terminal observation/query window that decode
+                    # actually serves. The query component is weighted rather
+                    # than merely unioned into the reconstruction query set;
+                    # otherwise a few question tokens are diluted among all
+                    # proxy reconstruction positions.
+                    qwindow = max(int(keep_tail), int(query_window or 0))
+                    qtail = torch.arange(max(0, L - qwindow), L,
+                                         device=device)
+                    query_scores = []
+                    for idx, _k, _v in entries:
+                        attns = replay_fns[idx](qtail)
+                        query_scores.append(aggregate_reconstruction(attns, L))
+                    query_shared = torch.stack(query_scores).mean(dim=0)
+                    try:
+                        weight = float(os.environ.get(
+                            "FORGE_KV2_QUERY_TAIL_WEIGHT", "0.65"))
+                    except ValueError:
+                        weight = 0.65
+                    weight = min(1.0, max(0.0, weight))
+                    final_scores = ((1.0 - weight) * final_scores
+                                    + weight * query_shared)
                 used_replay = True
             except Exception as e:  # eviction must still happen — degrade honestly
                 logger.warning("KV2 activation replay failed; falling back to "
                                "KeyDiff-only scoring: %s", e)
     if final_scores is None:
         final_scores = proxy_shared
+    selection_scores = env_span_boost(final_scores)
 
-    mask = eviction_keep_mask(final_scores, compression_ratio, keep_tail)
+    mask = eviction_keep_mask(selection_scores, compression_ratio, keep_tail)
     keep_pos = mask.nonzero(as_tuple=True)[0]
     compressed = [(idx, k[:, :, keep_pos], v[:, :, keep_pos])
                   for idx, k, v in entries]
@@ -584,6 +638,7 @@ class KVSquaredKVCache:
     def __init__(self, budget: int = 512, compression_ratio: float = 0.5,
                  obs_window: int = 128, chunk_size: int = 4096,
                  top_ratio: float | None = None, adaptive: bool = False,
+                 query_window: int | None = None,
                  n_kv_heads: int = 2, head_dim: int = 128,
                  device: str = "cuda", dtype: torch.dtype = torch.bfloat16):
         self.budget = budget
@@ -592,6 +647,7 @@ class KVSquaredKVCache:
         self.chunk_size = chunk_size
         self.top_ratio = top_ratio
         self.adaptive = adaptive
+        self.query_window = query_window
         self.n_kv = n_kv_heads
         self.head_dim = head_dim
         self.device = device
@@ -738,6 +794,7 @@ class KVSquaredKVCache:
                 keep_tail=self.obs_window,
                 replay_fns=replay_fns,
                 adaptive=self.adaptive,
+                query_window=self.query_window,
                 cache_positions=cache_positions,
                 cached_scores=self._prefill_importance,
                 return_scores=True,

@@ -66,7 +66,8 @@ def build_needle_ids(tok, ctx_len: int, depth: float, passkey: str) -> torch.Ten
     return torch.tensor([ids], dtype=torch.long)
 
 
-def tune_cache(eng, strategy: str, total_budget: int) -> None:
+def tune_cache(eng, strategy: str, total_budget: int,
+               query_window: int = 0) -> None:
     """Set post-activation survivor budgets using total-cache semantics."""
     cache = getattr(eng, "kv_cache", None)
     if cache is None or strategy == "standard":
@@ -84,6 +85,8 @@ def tune_cache(eng, strategy: str, total_budget: int) -> None:
         cache.max_capacity = total_budget
     else:
         return
+    if query_window > 0 and hasattr(cache, "query_window"):
+        cache.query_window = max(obs, query_window)
     cache.compact_over = total_budget
     cache.activation_capture_threshold = total_budget
 
@@ -93,7 +96,10 @@ def needle_span(tok, ctx_len: int, depth: float, passkey: str):
     prefix = "\nThe secret access code is "
     needle = f"{prefix}{passkey}. Remember this code exactly.\n"
     needle_len = len(_ids(tok, needle))
-    pass_start = len(_ids(tok, prefix))
+    # BPE merges the prefix's trailing space with the first passkey
+    # character ("ĠK"), so the semantic passkey span starts one token
+    # before the standalone-prefix length. The end boundary is exact.
+    pass_start = len(_ids(tok, prefix)) - 1
     pass_end = len(_ids(tok, prefix + passkey))
     question_len = len(_ids(tok, "\nQuestion: What is the secret access code? Answer with only the code.\nAnswer:"))
     body_len = ctx_len - question_len
@@ -160,12 +166,49 @@ def run_case(eng, ids: torch.Tensor, passkey: str, max_new_tokens: int,
         passkey_token_count = max(0, passkey_range[1] - passkey_range[0])
         passkey_hit_positions = int(((keep >= passkey_range[0])
                                      & (keep < passkey_range[1])).sum().item())
+    final_positions = None
+    for entry in prefill_kv or []:
+        if (isinstance(entry, tuple) and len(entry) == 2
+                and torch.is_tensor(entry[0])):
+            final_positions = getattr(entry[0], "_forge_positions", None)
+            if final_positions is not None:
+                final_positions = final_positions.detach().cpu()
+                break
+    final_needle_survivors = 0
+    final_passkey_survivors = 0
+    if final_positions is not None:
+        if needle_range is not None:
+            final_needle_survivors = int(
+                ((final_positions >= needle_range[0])
+                 & (final_positions < needle_range[1])).sum().item())
+        if passkey_range is not None:
+            final_passkey_survivors = int(
+                ((final_positions >= passkey_range[0])
+                 & (final_positions < passkey_range[1])).sum().item())
+    initial_needle_positions = []
+    final_needle_positions = []
+    if first_keep and needle_range is not None:
+        keep = first_keep[0]
+        initial_needle_positions = sorted(
+            (keep[(keep >= needle_range[0]) & (keep < needle_range[1])]
+             - needle_range[0]).tolist())
+    if final_positions is not None and needle_range is not None:
+        fp = final_positions
+        final_needle_positions = sorted(
+            (fp[(fp >= needle_range[0]) & (fp < needle_range[1])]
+             - needle_range[0]).tolist())
     return {
         "hit": passkey.lower() in text.lower(),
         "needle_survivors": needle_hit_positions,
+        "initial_needle_positions": initial_needle_positions,
+        "final_needle_positions": final_needle_positions,
+        "final_positions": (final_positions.tolist()
+                            if final_positions is not None else []),
         "needle_tokens": needle_token_count,
         "passkey_survivors": passkey_hit_positions,
         "passkey_tokens": passkey_token_count,
+        "final_needle_survivors": final_needle_survivors,
+        "final_passkey_survivors": final_passkey_survivors,
         "answer": text.strip().replace("\n", " ")[:120],
         "elapsed_s": round(elapsed, 3),
         "kv_len_max": max(kv_lens) if kv_lens else ids.shape[1],
@@ -188,6 +231,8 @@ def main() -> None:
                     help="local checkpoint dir/file; overrides --model")
     ap.add_argument("--config-name", default="lfm3_1p7b")
     ap.add_argument("--max-new-tokens", type=int, default=12)
+    ap.add_argument("--query-window", type=int, default=0,
+                    help="attention-replay query width; 0 uses the protected tail")
     ap.add_argument("--seed", type=int, default=17)
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
@@ -222,7 +267,7 @@ def main() -> None:
                      quantize=None, warmup=False, use_prefix_cache=False)
         for frac in budget_fracs:
             total_budget = max(16, int(round(args.ctx * frac)))
-            tune_cache(eng, strategy, total_budget)
+            tune_cache(eng, strategy, total_budget, args.query_window)
             for depth in depths:
                 passkey = f"KX{args.seed}{int(depth * 100)}{int(frac * 1000)}Z"
                 ids = build_needle_ids(eng.tokenizer, args.ctx, depth, passkey)
