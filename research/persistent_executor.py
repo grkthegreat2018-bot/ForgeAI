@@ -43,7 +43,7 @@ from research.json_compat import loads
 # ── env scrubbing (shared parent/worker logic — worker gets its own copy) ──
 
 _SECRET_ENV_RE = re.compile(
-    r'(token|secret|pass|credential|private|api[_-]?key|auth|bearer'
+    r'((^hf_)|token|secret|pass|credential|private|api[_-]?key|auth|bearer'
     r'|jwt|cookie|session|netrc|(^|_)(key|pwd|url|dsn|cert)($|_))',
     re.IGNORECASE)
 
@@ -182,7 +182,7 @@ _TAG = '<sandbox>'
 # list — the old prefix allowlist passed FORGE_API_KEY, NVIDIA_API_KEY,
 # NODE_AUTH_TOKEN, CARGO_REGISTRY_TOKEN, OS_PASSWORD… (prefixes beat deny).
 _scrub = _re.compile(
-    r'(token|secret|pass|credential|private|api[_-]?key|auth|bearer'
+    r'((^hf_)|token|secret|pass|credential|private|api[_-]?key|auth|bearer'
     r'|jwt|cookie|session|netrc|(^|_)(key|pwd|url|dsn|cert)($|_))',
     _re.I)
 _keep_safe = frozenset({'TOKENIZERS_PARALLELISM'})
