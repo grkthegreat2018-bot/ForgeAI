@@ -635,6 +635,76 @@ def test_fused_rope_qknorm_decode_keeps_functional_past(monkeypatch):
     assert getattr(past2[2][0], "_forge_logical_len", None) == 12
 
 
+def _cuda_qknorm_tiny(monkeypatch):
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+    monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
+    model = _tiny_capture_model().cuda()
+    attn = model.blocks[2].attn
+    with torch.no_grad():
+        attn.q_norm.weight.mul_(1.37)
+        attn.k_norm.weight.mul_(0.81)
+    attn._qk_norm_identity = False
+    return model, attn
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(),
+                    reason="fused QK-norm+RoPE wrapper is CUDA-only")
+def test_fused_wrapper_compacted_decode_matches_original(monkeypatch):
+    """The opt-in FusedQKNormRopeCacheWrapper derived RoPE time from the
+    physical cache length, rewinding positions after compaction (logit
+    error ~0.6), and dropped the compressed-cache position metadata."""
+    from forge.engine.attention.fused_qk_norm_rope_cache import (
+        FusedQKNormRopeCacheWrapper,
+    )
+    from forge.model_loader import unpack_output_with_kv
+
+    torch.manual_seed(21)
+    model, _attn = _cuda_qknorm_tiny(monkeypatch)
+    ids = torch.randint(0, 256, (1, 16), device="cuda")
+    keep = torch.tensor([0, 1, 2, 8, 12, 13, 14], device="cuda")
+
+    def run():
+        with torch.no_grad():
+            _l, past = unpack_output_with_kv(model(ids[:, :15], use_cache=True))
+            past = list(past)
+            for i, e in enumerate(past):
+                if isinstance(e, tuple) and len(e) == 2 and torch.is_tensor(e[0]):
+                    k, v = e[0][:, :, keep], e[1][:, :, keep]
+                    k._forge_logical_len = 15
+                    k._forge_positions = keep.clone()
+                    past[i] = (k, v)
+            lg, past2 = unpack_output_with_kv(
+                model(ids[:, 15:], past_key_values=past, use_cache=True))
+        return lg[0, -1].float(), past2
+
+    ref, _ = run()
+    FusedQKNormRopeCacheWrapper().apply(model)
+    got, past2 = run()
+    assert torch.allclose(got, ref, atol=1e-4)
+    assert getattr(past2[2][0], "_forge_logical_len", None) == 16
+    assert past2[2][0]._forge_positions.tolist() == keep.tolist() + [15]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(),
+                    reason="fused QK-norm+RoPE wrapper is CUDA-only")
+def test_fused_wrapper_delegates_sliding_window_layers(monkeypatch):
+    """The wrapper has no SWA mask; SWA layers must use the original forward."""
+    from forge.engine.attention.fused_qk_norm_rope_cache import (
+        FusedQKNormRopeCacheWrapper,
+    )
+    from forge.model_loader import unpack_output_with_kv
+
+    torch.manual_seed(22)
+    model, attn = _cuda_qknorm_tiny(monkeypatch)
+    attn.sliding_window = 4
+    ids = torch.randint(0, 256, (1, 12), device="cuda")
+    with torch.no_grad():
+        ref, _ = unpack_output_with_kv(model(ids, use_cache=True))
+        FusedQKNormRopeCacheWrapper().apply(model)
+        got, _ = unpack_output_with_kv(model(ids, use_cache=True))
+    assert torch.allclose(got.float(), ref.float(), atol=1e-4)
+
+
 def test_engine_chunked_prefill_wires_activation_replay_into_kvsquared():
     from unittest.mock import MagicMock
 

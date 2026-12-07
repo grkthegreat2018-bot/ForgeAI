@@ -197,6 +197,10 @@ class FusedQKNormRopeCacheWrapper:
               f"(kv_quant={self.kv_quant_bits})")
 
     def _patch(self, attn_module, name: str):
+        # Lazy (like apply()'s GroupedQueryAttention import): avoids an
+        # engine -> model import cycle at module import time.
+        from forge.model.layers import logical_past_len, stamp_kv_positions
+
         original_forward = attn_module.forward
         self._original_forwards[name] = original_forward
 
@@ -226,6 +230,16 @@ class FusedQKNormRopeCacheWrapper:
                     x, past_key_value=past_key_value, use_cache=use_cache,
                     preallocated_cache=preallocated_cache, layer_idx=layer_idx,
                     attention_bias=attention_bias, position_ids=position_ids)
+            if (getattr(self, "sliding_window", None) is not None
+                    or getattr(self, "_attn_scale", None) is not None
+                    or getattr(self, "sinks", None) is not None):
+                # Semantics this fused path does not implement (SWA window
+                # mask, Granite logit scale, attention sinks): the original
+                # forward is the only correct path for these layers.
+                return original_forward(
+                    x, past_key_value=past_key_value, use_cache=use_cache,
+                    preallocated_cache=preallocated_cache, layer_idx=layer_idx,
+                    attention_bias=attention_bias, position_ids=position_ids)
             B, T, _C = x.shape
             hd = self.head_dim
 
@@ -241,7 +255,9 @@ class FusedQKNormRopeCacheWrapper:
             # Fused QK-Norm + RoPE + cache write
             past_len = preallocated_cache.position if preallocated_cache is not None else 0
             if past_key_value is not None:
-                past_len = past_key_value[0].shape[-2]
+                # Logical stream time — a compacted functional cache is
+                # physically shorter than the sequence it represents.
+                past_len = logical_past_len(past_key_value)
 
             # Get RoPE cos/sin caches
             if hasattr(self.rope, 'cos_cached'):
@@ -289,6 +305,7 @@ class FusedQKNormRopeCacheWrapper:
                 if past_key_value is not None:
                     k = torch.cat([past_key_value[0], k], dim=-2)
                     v = torch.cat([past_key_value[1], v], dim=-2)
+                    stamp_kv_positions(past_key_value[0], k, T)
                 k_full, v_full = k, v
 
             new_kv = (k_full, v_full) if use_cache else None

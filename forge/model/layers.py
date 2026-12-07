@@ -212,6 +212,32 @@ class RotaryEmbedding(nn.Module):
         return self._apply_rope(x, cos, sin)
 
 
+def logical_past_len(past_key_value) -> int:
+    """Stream time of a functional past KV (survives cache compaction).
+
+    Compaction shrinks the physical cache but not time: RoPE offsets must
+    come from ``_forge_logical_len`` when present, not ``K.shape[-2]``.
+    """
+    if past_key_value is None:
+        return 0
+    k = past_key_value[0]
+    return int(getattr(k, "_forge_logical_len", k.shape[-2]))
+
+
+def stamp_kv_positions(past_k: torch.Tensor, k: torch.Tensor,
+                       T: int) -> torch.Tensor:
+    """Carry logical length + survivor stream positions onto ``k``, the
+    concatenation of ``past_k`` and ``T`` new keys. Returns the positions."""
+    logical = logical_past_len((past_k,))
+    k._forge_logical_len = logical + T
+    old = getattr(past_k, "_forge_positions", None)
+    if not (torch.is_tensor(old) and old.numel() == past_k.shape[-2]):
+        old = torch.arange(logical, device=k.device)
+    k._forge_positions = torch.cat([
+        old.to(k.device), torch.arange(logical, logical + T, device=k.device)])
+    return k._forge_positions
+
+
 class GroupedQueryAttention(nn.Module):
     """GQA: n_heads query heads share n_kv_heads KV heads (saves KV cache memory).
 
@@ -341,9 +367,7 @@ class GroupedQueryAttention(nn.Module):
             if preallocated_cache is not None:
                 past_len = preallocated_cache.position
             else:
-                past_len = (int(getattr(past_key_value[0], "_forge_logical_len",
-                                        past_key_value[0].shape[-2]))
-                            if past_key_value is not None else 0)
+                past_len = logical_past_len(past_key_value)
             # Slice cos/sin tables to the current sequence positions
             cos_slice = self.rope.cos_cached[past_len:past_len + T, :].to(q.dtype)
             sin_slice = self.rope.sin_cached[past_len:past_len + T, :].to(q.dtype)
@@ -365,9 +389,7 @@ class GroupedQueryAttention(nn.Module):
                     q = self.rope(q, offset=past_len, position_ids=position_ids)
                     k = self.rope(k, offset=past_len, position_ids=position_ids)
                 else:
-                    past_len = (int(getattr(past_key_value[0], "_forge_logical_len",
-                                            past_key_value[0].shape[-2]))
-                                if past_key_value is not None else 0)
+                    past_len = logical_past_len(past_key_value)
                     q = self.rope(q, offset=past_len, position_ids=position_ids)
                     k = self.rope(k, offset=past_len, position_ids=position_ids)
 
@@ -431,24 +453,13 @@ class GroupedQueryAttention(nn.Module):
                     k, v = preallocated_cache.kv_slice(
                         layer_idx, total_len)
         elif past_key_value is not None:
-            logical_past_len = int(getattr(
-                past_key_value[0], "_forge_logical_len",
-                past_key_value[0].shape[-2]))
             k = torch.cat([past_key_value[0], k], dim=-2)
             v = torch.cat([past_key_value[1], v], dim=-2)
             # Eviction compacts the physical cache but not time itself:
             # carry the original sequence length and survivor positions
             # across the concatenated tensor so the next step's RoPE offset
             # and compaction scoring remain anchored to the original stream.
-            k._forge_logical_len = logical_past_len + T
-            old_positions = getattr(past_key_value[0], "_forge_positions", None)
-            if not (torch.is_tensor(old_positions)
-                    and old_positions.numel() == past_key_value[0].shape[-2]):
-                old_positions = torch.arange(logical_past_len, device=k.device)
-            new_positions = torch.arange(
-                logical_past_len, logical_past_len + T, device=k.device)
-            k._forge_positions = torch.cat([old_positions.to(k.device), new_positions])
-            kv_positions = k._forge_positions
+            kv_positions = stamp_kv_positions(past_key_value[0], k, T)
 
         # A preallocated cache is the authoritative KV store.  Returning its
         # tensors again as functional presents would silently duplicate the
