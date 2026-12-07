@@ -21,6 +21,7 @@ real tests live in `tests/`) · `download_`/`gen_` data pipelines ·
 | `bench_fluxspec.py` | Bench: sequential vs self-speculative decode throughput. Trains a small FluxLM on a repetitive+natural mixed s |
 | `bench_gate_route.py` | Measure ForgeGate route-probe scores on real chat prompts. The route head was trained on the gate_r template ( |
 | `bench_kv_needle.py` | Needle-in-context benchmark for live KV-compaction strategies. Compares uncompressed `standard` with live `snapkv`/`kvsquared` across depths and survivor budgets. |
+| `bench_kv_fidelity.py` | Teacher-forced fidelity of live KV compaction on natural text: KL / top-1 agreement / NLL vs uncompressed `standard` through the production compaction seam. |
 | `bench_lfm3_evolve.py` | LFM3 evolve-proposer throughput + graph-equality harness. Loads the LFM3 checkpoint the way LLMProposer._load_ |
 | `bench_load_time.py` | Phase-level benchmark for ForgeEngine checkpoint loading. Times every stage of ForgeEngine.from_checkpoint() o |
 | `bench_lookahead.py` | Lookahead decode (n-gram draft + batched verify) on spark — lossless parallel decode probe. Compares standard  |
