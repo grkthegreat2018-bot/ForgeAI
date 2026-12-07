@@ -300,6 +300,24 @@ def _group_prefix(keys: torch.Tensor, vals: torch.Tensor,
     return out
 
 
+def _host_group_add(dst: torch.Tensor, idx: np.ndarray,
+                    vals: np.ndarray) -> None:
+    """Deterministic ``dst.index_add_`` for HOST (numpy) index/value arrays.
+
+    Duplicate indices are pre-summed on the host (``np.bincount``: float64,
+    fixed order), so the device write touches every index exactly once and
+    CUDA float-atomic arrival order cannot change the result. Raw
+    ``index_add_`` with duplicate host indices made FluxLM logits differ
+    between identical runs (test_cuda_forward_deterministic, ~75% flaky)."""
+    if idx.size == 0:
+        return
+    u, inv = np.unique(idx, return_inverse=True)
+    tot = np.bincount(inv.reshape(-1), weights=np.asarray(vals, dtype=np.float64).reshape(-1),
+                      minlength=u.size)
+    dst.index_add_(0, torch.from_numpy(u).to(dst.device, torch.int64),
+                   torch.from_numpy(tot).to(dst.device, dst.dtype))
+
+
 def _group_add(dst: torch.Tensor, keys: torch.Tensor,
                vals: torch.Tensor) -> None:
     """Deterministic ``dst.index_add_(0, keys, vals)`` (see _scatter_sum).

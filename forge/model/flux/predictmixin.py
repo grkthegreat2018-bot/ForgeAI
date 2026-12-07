@@ -7,7 +7,7 @@ import re
 import numpy as np
 import torch
 
-from .helpers import _MIX1, _mix64, _scatter_sum
+from .helpers import _MIX1, _host_group_add, _mix64, _scatter_sum
 from .kernels import HAS_TRITON
 
 if HAS_TRITON:
@@ -2038,9 +2038,7 @@ class _PredictMixin:
         if res is not None:
             (li, lv), (fi, fv) = res
             if li is not None:
-                row.index_add_(0, torch.from_numpy(li).to(
-                    self._dev, torch.int64), torch.from_numpy(
-                    lv * mem_scale).to(self._dev, torch.float32))
+                _host_group_add(row, li, lv * mem_scale)
             if fi is not None:
                 _ws = self._wR[warm] if c.cond_hedge else self._w
                 _fc = c.lift_clip * min(
@@ -2048,9 +2046,7 @@ class _PredictMixin:
                         _ws[self._chix["gcell"]]), 1.0)
                 ft = torch.zeros(row.numel(), dtype=torch.float32,
                                  device=self._dev)
-                ft.index_add_(0, torch.from_numpy(fi).to(
-                    self._dev, torch.int64), torch.from_numpy(
-                    fv).to(self._dev, torch.float32))
+                _host_group_add(ft, fi, fv)
                 ft.clamp_(-_fc, _fc)
                 row.add_(_masked(ft) * mem_scale)
         gl = self._gsyn_lift_vec(warm, q=gsyn_q)
