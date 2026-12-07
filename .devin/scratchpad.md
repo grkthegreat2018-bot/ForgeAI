@@ -4696,3 +4696,15 @@ Next high-value steps:
 - Decode compaction rewound `_forge_logical_len` by one per compaction (fixed in fee3aae). Earlier "passkey survived but wrong answer" evidence was a telemetry artifact: `_forge_prefill_kv` is the prompt-boundary snapshot, not final decode KV.
 - Span alpha 1.0 default (c4b9cbb). ctx1024 grid: SnapKV 6/9, KV2 5/9; 2% budget still 0/3 for both (20 tokens total, 5 tail — likely capacity floor).
 - Queue: multi-seed/context validation, 2% budget analysis, fused/preallocated path position audit.
+
+## 2026-12-07 SWA (sliding-window) layers under compressed KV — investigation
+- LFM3-1.7B has 11 attention layers: 6 full (theta 1e6, partial rotary .5) + 5 sliding (W=256, theta 1e4).
+- Found two semantic mismatches: (A) activation replay used causal-only masks for SWA layers; (B) decode SWA mask used physical slot distance, so compacted survivors far outside the logical window stayed visible at RoPE distances never trained.
+- Baseline (no A/B), seeds 23+31, ctx 1024+2048, depths .1/.5/.9, budgets 2/5/10%: standard 36/36, snapkv 26/36, kvsquared 20/36.
+- With A+B (semantically faithful): snapkv 16/36, kvsquared 16/36 — needle accuracy DROPS. snapkv ctx2048 2% fell 4/6 -> 0/6 at identical passkey retention (18/30), so B removes a useful retrieval path (SWA layers copying from out-of-window survivors).
+- Ablation running (tags swa_A_only, swa_B_only). Added scripts/bench_kv_fidelity.py (teacher-forced KL/top-1 vs standard) because needle-only evidence cannot decide semantics.
+- Idea queue: StreamingLLM-style cache-relative RoPE re-anchoring for SWA layers (keep visibility, remove OOD distances); per-layer-type survivor sets (SWA layers keep recency ring).
+- Process lesson: never `git stash` source files while background benchmark processes are starting; use index-only staging (.devin/stage_util.py) instead.
+- RESULT (895bc2a): FORGE_KV_SWA_SCORE=exclude + logical SWA mask is the new default. Needle: snapkv 28/36, kv2 23/36 (causal 26/20, window 16/16). Ablation showed the logical mask alone never changes needle hits (46/72 continuations change after the code) but cuts 10%-budget KL by ~0.25-0.3; windowed replay alone caused the whole needle drop.
+- Fidelity (ctx1024, 4 docs, n=64; KL nats snapkv5/snapkv10/kv2_5/kv2_10): causal+phys 2.66/2.13/2.81/2.11; causal+logical 2.67/1.88/2.73/1.82; window+logical 3.22/1.61/2.76/1.75; exclude+logical 2.70/1.64/2.75/1.70.
+- Next: head-aggregation (max over heads) for low budgets; larger fidelity sample (8 docs, n=128) before claiming small deltas.
