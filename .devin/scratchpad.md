@@ -4691,3 +4691,8 @@ Next high-value steps:
 - ctx1024 grid, depth .1/.5/.9, budgets 2/5/10%, span+query-tail enabled: SnapKV 5/9 hits (3/3 at 5%, 2/3 at 10%); KV2 3/9 (0/3 at 5%, 3/3 at 10%); both 0/3 at 2%. Pre-feature baseline was SnapKV 1/9, KV2 2/9.
 - Negative result: `--query-window 32` reduced hits because filler/query-context attention diluted terminal-question evidence. Keep query width tied to protected tail unless evidence changes.
 - Important residual: cases exist with all passkey tokens retained yet wrong output, so survivor retention is necessary but not sufficient. Investigate attention-position semantics and non-passkey context requirements next.
+
+## 2026-12-07 repeated-compaction stream-time fix
+- Decode compaction rewound `_forge_logical_len` by one per compaction (fixed in fee3aae). Earlier "passkey survived but wrong answer" evidence was a telemetry artifact: `_forge_prefill_kv` is the prompt-boundary snapshot, not final decode KV.
+- Span alpha 1.0 default (c4b9cbb). ctx1024 grid: SnapKV 6/9, KV2 5/9; 2% budget still 0/3 for both (20 tokens total, 5 tail — likely capacity floor).
+- Queue: multi-seed/context validation, 2% budget analysis, fused/preallocated path position audit.

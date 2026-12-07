@@ -1098,3 +1098,10 @@ kernel site.
 - Symptom: full CPU unit suite had one failure, `test_sandbox_escapes.py::TestFilesystemJail::test_env_scrubbed`; worker env still contained `HF_HUB_DOWNLOAD_TIMEOUT`.
 - Root cause: scrubber removed secret-pattern names such as tokens/keys but did not implement the test's conservative privacy invariant that all `HF_*` variables stay out of untrusted workers.
 - Fix: parent-side and worker-side env scrubbers now drop all `HF_*` variables. Validation: sandbox escape file 26/26 passed; prior full suite otherwise completed 4073 passed/15 skipped with this as the only failure.
+
+## 2026-12-07 — Repeated KV compaction rewound decode RoPE time by one step
+
+- Symptom: compressed-cache needle runs lost passkey tokens after post-prefill compactions; final-survivor telemetry had read the prompt-boundary `_forge_prefill_kv` snapshot, hiding the loss.
+- Root cause: `_maybe_compact_past_kv` re-stamped `_forge_logical_len` from the pre-concatenation value carried on the input tensor, so every decode-time compaction rewound stream time by one token. The benchmark separately treated `_forge_prefill_kv` (prefix-cache boundary snapshot) as the final cache.
+- Fix: derive logical length from `max(_forge_positions)+1`; benchmark spies the engine compaction path for final survivors. Span prior alpha default raised to 1.0 after measurement.
+- Evidence: regression in `test_kv2_kv.py::test_compacted_cache_preserves_logical_rope_position_metadata`; focused KV suites 47/47; ctx1024 needle grid SnapKV 6/9, KV2 5/9 (was 5/9, 3/9).
