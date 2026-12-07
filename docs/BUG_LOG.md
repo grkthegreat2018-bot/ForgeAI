@@ -1060,3 +1060,18 @@ kernel site.
 - Root cause: `eviction_keep_mask` scored `(L - keep_tail) * keep_ratio` survivors and then also protected the entire tail, double-counting tail capacity.
 - Fix: tail protection now consumes part of the survivor budget; scored-region top-k fills only remaining slots.
 - Regression coverage: `tests/unit/test_kv2_kv.py::test_kvsquared_compact_past_kv_shared_positions_and_passthrough`; focused KV2/R60 suite 38/38.
+
+## 2026-12-06 - compressed KV caches rewound RoPE positions during decode
+- Symptom: functional-cache eviction reduced physical sequence length; attention inferred the next token position from `past_key_value[0].shape[-2]`, so post-compaction tokens were rotary-encoded as if time had restarted inside the compressed cache.
+- Root cause: compaction discarded tokens but no logical-length metadata survived across per-step concatenation.
+- Resolution: `_maybe_compact_past_kv` stamps surviving K tensors with `_forge_logical_len`; `Attention` consumes and increments that metadata when concatenating decode KV. Regression coverage: `test_compacted_cache_preserves_logical_rope_position_metadata`.
+
+## 2026-12-06 - StandardDecoding bypassed KV2 activation-replay capture
+- Symptom: engine-level `_prefill` wiring did not activate KV2 stage-2 scoring in ordinary production generation; `stage2_compactions` stayed zero.
+- Root cause: `StandardDecoding.generate()` performs its own prefill and bypasses `ForgeEngine._prefill()`.
+- Resolution: added optional prefill-capture callbacks through `StandardDecoding.generate()` and wired them from `ForgeEngine`; regression coverage `test_engine_standard_decoding_prefill_uses_activation_replay`.
+
+## 2026-12-06 - GUI activation catalog drifted from ActivationConfig
+- Symptom: `test_catalog_covers_all_activation_config_fields` failed for `use_cost_aware_prefix_cache`, `use_disk_prefix_cache`, and `use_resource_policy`.
+- Root cause: ActivationConfig gained OpenSet caching/resource-policy flags without matching GUI catalog entries.
+- Resolution: added the three Caching category fields; catalog test now passes 21/21.

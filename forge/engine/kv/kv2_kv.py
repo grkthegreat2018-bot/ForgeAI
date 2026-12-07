@@ -575,6 +575,7 @@ class KVSquaredKVCache:
         self.replay_fn = None
         self.max_capacity = budget + obs_window
         self.compact_over = self.max_capacity
+        self.activation_capture_threshold = budget
         self.max_seq_len = 0
 
         self.k_cache = None
@@ -599,6 +600,7 @@ class KVSquaredKVCache:
         self.obs_window = max(0, min(self.obs_window, max_seq_len))
         self.max_capacity = self.budget + self.obs_window
         self.compact_over = self.max_capacity
+        self.activation_capture_threshold = self.budget
         self.clear()
 
     def set_activation_replays(self, replays: dict[int, object], seq_len: int,

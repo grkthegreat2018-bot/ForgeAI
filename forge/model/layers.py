@@ -341,7 +341,9 @@ class GroupedQueryAttention(nn.Module):
             if preallocated_cache is not None:
                 past_len = preallocated_cache.position
             else:
-                past_len = past_key_value[0].shape[-2] if past_key_value is not None else 0
+                past_len = (int(getattr(past_key_value[0], "_forge_logical_len",
+                                        past_key_value[0].shape[-2]))
+                            if past_key_value is not None else 0)
             # Slice cos/sin tables to the current sequence positions
             cos_slice = self.rope.cos_cached[past_len:past_len + T, :].to(q.dtype)
             sin_slice = self.rope.sin_cached[past_len:past_len + T, :].to(q.dtype)
@@ -363,7 +365,9 @@ class GroupedQueryAttention(nn.Module):
                     q = self.rope(q, offset=past_len, position_ids=position_ids)
                     k = self.rope(k, offset=past_len, position_ids=position_ids)
                 else:
-                    past_len = past_key_value[0].shape[-2] if past_key_value is not None else 0
+                    past_len = (int(getattr(past_key_value[0], "_forge_logical_len",
+                                            past_key_value[0].shape[-2]))
+                                if past_key_value is not None else 0)
                     q = self.rope(q, offset=past_len, position_ids=position_ids)
                     k = self.rope(k, offset=past_len, position_ids=position_ids)
 
@@ -424,8 +428,15 @@ class GroupedQueryAttention(nn.Module):
                     k, v = preallocated_cache.kv_slice(
                         layer_idx, total_len)
         elif past_key_value is not None and not _use_fused:
+            logical_past_len = int(getattr(
+                past_key_value[0], "_forge_logical_len",
+                past_key_value[0].shape[-2]))
             k = torch.cat([past_key_value[0], k], dim=-2)
             v = torch.cat([past_key_value[1], v], dim=-2)
+            # Eviction compacts the physical cache but not time itself:
+            # carry the original sequence length across the concatenated
+            # tensor so the next step's RoPE offset remains correct.
+            k._forge_logical_len = logical_past_len + T
 
         # A preallocated cache is the authoritative KV store.  Returning its
         # tensors again as functional presents would silently duplicate the

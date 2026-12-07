@@ -365,6 +365,66 @@ def test_engine_prefill_wires_activation_replay_into_kvsquared():
     assert cache.info()["stage2_reconstruction"] is False  # one-shot capture consumed
 
 
+def test_engine_standard_decoding_prefill_uses_activation_replay():
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from forge.engine.forge_engine import ForgeEngine
+    from forge.engine.kv_backend import build_kv_cache
+
+    class Tok:
+        eos_token_id = 0
+        bos_token_id = 0
+        pad_token_id = 0
+
+        def __call__(self, *args, **kwargs):
+            return SimpleNamespace(input_ids=torch.randint(0, 256, (1, 20)))
+
+        def decode(self, *args, **kwargs):
+            return "x"
+
+    torch.manual_seed(14)
+    model = _tiny_capture_model()
+    eng = ForgeEngine(model, Tok(), device="cpu")
+    cache = build_kv_cache("kvsquared", budget=8, obs_window=2)
+    cache.init(n_heads=4, head_dim=32, n_kv_heads=2, max_seq_len=128,
+               device="cpu", dtype=torch.float32)
+    eng.kv_cache = cache
+
+    eng.generate("prompt", max_new_tokens=1, finish_sentence=False)
+    assert cache.stage2_compactions == 1
+
+
+def test_compacted_cache_preserves_logical_rope_position_metadata():
+    from unittest.mock import MagicMock
+
+    from forge.engine.forge_engine import ForgeEngine
+    from forge.engine.kv_backend import build_kv_cache
+    from forge.model_loader import unpack_output_with_kv
+
+    torch.manual_seed(15)
+    model = _tiny_capture_model()
+    tok = MagicMock()
+    tok.eos_token_id = 0
+    eng = ForgeEngine(model, tok, device="cpu")
+    cache = build_kv_cache("kvsquared", budget=8, obs_window=2)
+    cache.init(n_heads=4, head_dim=32, n_kv_heads=2, max_seq_len=128,
+               device="cpu", dtype=torch.float32)
+    eng.kv_cache = cache
+
+    ids = torch.randint(0, 256, (1, 20))
+    logits, past = eng._prefill(ids)
+    assert past[2][0].shape[-2] <= 8
+    assert getattr(past[2][0], "_forge_logical_len", None) == 20
+
+    nxt = logits[:, -1].argmax(-1, keepdim=True)
+    with torch.inference_mode():
+        out = model(nxt, past_key_values=past, use_cache=True)
+    _logits2, past2 = unpack_output_with_kv(out)
+    assert past2[2][0].shape[-2] == past[2][0].shape[-2] + 1
+    assert getattr(past2[2][0], "_forge_logical_len", None) == 21
+
+
 def test_engine_chunked_prefill_wires_activation_replay_into_kvsquared():
     from unittest.mock import MagicMock
 

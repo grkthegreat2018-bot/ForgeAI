@@ -19,6 +19,12 @@ Usage:
 import torch
 
 
+def _is_kv_entry(entry) -> bool:
+    return (isinstance(entry, tuple) and len(entry) == 2
+            and torch.is_tensor(entry[0]) and torch.is_tensor(entry[1])
+            and entry[0].dim() >= 3 and entry[0].shape == entry[1].shape)
+
+
 class SnapKVCache:
     """KV cache with SnapKV observation-window eviction.
 
@@ -46,6 +52,48 @@ class SnapKVCache:
         self.attention_scores = None  # [n_kv, max_capacity] accumulated scores
         self.seq_len = 0
         self.max_capacity = budget + observation_window
+        self.compact_over = self.max_capacity
+        self.activation_capture_threshold = self.max_capacity
+        self.max_seq_len = 0
+        self.evictions = 0
+        self.stage2_compactions = 0
+        self.last_keep_positions = None
+        self._activation_replays = {}
+        self._activation_replay_len = 0
+        self._activation_replay_meta = {}
+
+    def init(self, n_heads: int, head_dim: int, n_kv_heads: int,
+             max_seq_len: int, device: str, dtype: torch.dtype):
+        """KVCacheStrategy geometry hook used by engine activation."""
+        self.n_kv = n_kv_heads
+        self.head_dim = head_dim
+        self.device = device
+        self.dtype = dtype
+        self.max_seq_len = max_seq_len
+        self.budget = max(1, min(self.budget, max_seq_len))
+        self.obs_window = max(0, min(self.obs_window, max_seq_len))
+        self.max_capacity = self.budget + self.obs_window
+        self.compact_over = self.max_capacity
+        self.activation_capture_threshold = self.max_capacity
+        self.clear()
+
+    def set_activation_replays(self, replays: dict[int, object], seq_len: int,
+                               meta: dict | None = None):
+        """Install one-shot prefill attention-replay callbacks.
+
+        SnapKV needs observation-window attention weights. The engine's KV²
+        activation capture can regenerate those weights exactly without a
+        second model forward; the callbacks are consumed on first compaction
+        because generated tokens invalidate the captured position mapping.
+        """
+        self._activation_replays = dict(replays or {})
+        self._activation_replay_len = int(seq_len)
+        self._activation_replay_meta = dict(meta or {})
+
+    def clear_activation_replays(self):
+        self._activation_replays = {}
+        self._activation_replay_len = 0
+        self._activation_replay_meta = {}
 
     def bf16_or_dtype(self):
         """Return bf16 if using bf16 dtype (saves 2x VRAM for attention scores),
@@ -143,6 +191,94 @@ class SnapKVCache:
             self.attention_scores[:, :, :total][:, :, keep]
         self.seq_len = new_seq_len
 
+    def _shared_importance(self, entries, seq_len: int, replay_fns=None):
+        """Return per-position importance shared across one layer group."""
+        device = entries[0][1].device
+        if replay_fns:
+            qpos = torch.arange(max(0, seq_len - self.obs_window), seq_len,
+                                device=device)
+            total = None
+            for idx, _k, _v in entries:
+                out = replay_fns[idx](qpos)
+                attn = out[0] if isinstance(out, (list, tuple)) else out
+                if attn.shape[-1] != seq_len or attn.shape[-2] != qpos.numel():
+                    raise ValueError(
+                        f"SnapKV replay shape {tuple(attn.shape)} does not match "
+                        f"({qpos.numel()}, {seq_len})")
+                layer = attn.float().sum(dim=(0, 1, 2))
+                total = layer if total is None else total + layer
+            return total / len(entries), True
+
+        # Honest degradation when prefill attention replay is unavailable:
+        # use the key-redundancy proxy rather than pretending zero-filled
+        # SnapKV scores contain information. First compaction normally has
+        # exact replay; later generated-token compactions use this fallback.
+        from forge.engine.kv.kv2_kv import keydiff_scores
+        proxies = [keydiff_scores(k).float().mean(dim=(0, 1))
+                   for _idx, k, _v in entries]
+        return torch.stack(proxies).mean(dim=0), False
+
+    def compact_past_kv(self, past_kv, **kw):
+        """Compact live per-layer presents with SnapKV survivor positions.
+
+        Attention ``(k, v)`` entries are compacted with one shared survivor
+        set; hybrid conv/SSM state entries pass through by identity. Exact
+        observation-window attention is available for the first post-prefill
+        compaction when the engine activation capture is enabled.
+        """
+        if not isinstance(past_kv, (list, tuple)):
+            return past_kv
+        groups: dict[int, list[tuple[int, torch.Tensor, torch.Tensor]]] = {}
+        for layer_idx, entry in enumerate(past_kv):
+            if _is_kv_entry(entry):
+                k, v = entry
+                groups.setdefault(k.shape[-2], []).append((layer_idx, k, v))
+        if not groups:
+            return past_kv
+
+        out = list(past_kv)
+        changed = False
+        for seq_len, entries in groups.items():
+            if seq_len <= self.max_capacity:
+                continue
+            replay_fns = None
+            if (self._activation_replays
+                    and self._activation_replay_len == seq_len
+                    and all(idx in self._activation_replays
+                            for idx, _k, _v in entries)):
+                replay_fns = self._activation_replays
+            try:
+                scores, used_replay = self._shared_importance(
+                    entries, seq_len, replay_fns)
+            except Exception:
+                scores, used_replay = self._shared_importance(
+                    entries, seq_len, None)
+
+            tail = min(self.obs_window, seq_len)
+            cand_end = seq_len - tail
+            n_scored = min(max(int(self.budget), 1), max(cand_end, 0))
+            device = entries[0][1].device
+            if n_scored > 0:
+                top = scores[:cand_end].topk(n_scored).indices.sort()[0]
+            else:
+                top = torch.empty(0, dtype=torch.long, device=device)
+            if tail:
+                tail_pos = torch.arange(cand_end, seq_len, device=device)
+                keep = torch.cat([top, tail_pos])
+            else:
+                keep = top
+            for layer_idx, k, v in entries:
+                out[layer_idx] = (k[:, :, keep], v[:, :, keep])
+            self.evictions += 1
+            self.last_keep_positions = keep
+            if used_replay:
+                self.stage2_compactions += 1
+            changed = True
+
+        if changed:
+            self.clear_activation_replays()
+        return type(past_kv)(out) if isinstance(past_kv, tuple) else out
+
     def get(self) -> tuple[torch.Tensor, torch.Tensor]:
         """Get current KV cache."""
         return self.k_cache[:, :, :self.seq_len], self.v_cache[:, :, :self.seq_len]
@@ -157,6 +293,10 @@ class SnapKVCache:
         self.v_cache = None
         self.attention_scores = None
         self.seq_len = 0
+        self.evictions = 0
+        self.stage2_compactions = 0
+        self.last_keep_positions = None
+        self.clear_activation_replays()
 
     def info(self) -> dict:
         current_size = self.seq_len
@@ -165,7 +305,12 @@ class SnapKVCache:
             "observation_window": self.obs_window,
             "budget": self.budget,
             "max_capacity": self.max_capacity,
+            "compact_over": self.compact_over,
             "current_size": current_size,
             "seq_len": self.seq_len,
             "compression": max(1.0, self.seq_len / max(1, current_size)),
+            "evictions": self.evictions,
+            "stage2_compactions": self.stage2_compactions,
+            "activation_replay_pending": bool(self._activation_replays),
+            "activation_replay_layers": sorted(self._activation_replays),
         }

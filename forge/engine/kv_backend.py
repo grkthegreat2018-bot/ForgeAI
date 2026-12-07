@@ -403,7 +403,7 @@ _LAZY_KV_STRATEGIES = frozenset({
 #: ``info()`` now reports ``decode_live: False`` + ``dormant`` so
 #: ``diagnostics()``/``stats()`` show effective state, not requested state.
 _LIVE_KV_STRATEGIES = frozenset({
-    "standard", "beacon", "anchor", "metakv", "flux", "kvsquared",
+    "standard", "beacon", "anchor", "metakv", "flux", "kvsquared", "snapkv",
 })
 
 
@@ -444,7 +444,6 @@ def _build_kv_cache_impl(strategy: str = "standard",
         "hadamard_int4": HadamardKVCache,
         "compressed": CompressedKVCacheStrategy,
         "streaming": StreamingKVCacheStrategy,
-        "snapkv": SnapKVCacheStrategy,
         "snapkv_4bit": SnapKV4BitCache,
         "2bit": KV2BitCacheStrategy,
         "paged_eviction": None,  # lazy import
@@ -520,6 +519,9 @@ def _build_kv_cache_impl(strategy: str = "standard",
     if strategy == "metakv":
         from forge.engine.kv.metakv import MetaKVCache
         return MetaKVCache(**kwargs)
+    if strategy == "snapkv":
+        from forge.engine.kv.snapkv import SnapKVCache
+        return SnapKVCache(**kwargs)
     cls = strategies.get(strategy)
     if cls is not None:
         return cls(**kwargs)
@@ -551,38 +553,6 @@ class StreamingKVCacheStrategy(KVCacheStrategy):
     def get(self, positions):
         k, v, _ = self.cache.get()
         return k, v
-
-    def get_past_kv(self):
-        return self.cache.get_past_kv()
-
-    def clear(self):
-        self.cache.clear()
-        self.seq_len = 0
-
-    def info(self):
-        return self.cache.info()
-
-
-class SnapKVCacheStrategy(KVCacheStrategy):
-    """SnapKV: observation-window eviction. Wraps snapkv.py."""
-
-    def init(self, n_heads, head_dim, n_kv_heads, max_seq_len, device, dtype):
-        from forge.engine.kv.snapkv import SnapKVCache
-        obs_window = 128
-        budget = min(512, max_seq_len)
-        self.cache = SnapKVCache(
-            observation_window=obs_window, budget=budget,
-            n_kv_heads=n_kv_heads, head_dim=head_dim,
-            device=device, dtype=dtype,
-        )
-        self.seq_len = 0
-
-    def append(self, k, v, position, attention_weights=None):
-        self.cache.append(k, v, position, attention_weights=attention_weights)
-        self.seq_len = self.cache.seq_len
-
-    def get(self, positions):
-        return self.cache.get()
 
     def get_past_kv(self):
         return self.cache.get_past_kv()

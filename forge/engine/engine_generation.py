@@ -384,6 +384,8 @@ class _GenerationMixin:
                     stop=params.stop, tokenizer=self.tokenizer,
                     kv_compact=self._maybe_compact_past_kv,
                     suffix_mem=self._suffix_mem_for(params),
+                    prefill_capture_begin=self._kv2_activation_capture_begin,
+                    prefill_capture_finish=self._kv2_activation_capture_finish,
                     seed=params.seed,
                     # Seam for strategy loops: honored by decoders that
                     # support cooperative abort, harmlessly **_ignored
@@ -1148,7 +1150,9 @@ class _GenerationMixin:
         cache = getattr(self, "kv_cache", None)
         if cache is None or not hasattr(cache, "set_activation_replays"):
             return None
-        if seq_len <= getattr(cache, "budget", 0):
+        capture_threshold = getattr(
+            cache, "activation_capture_threshold", getattr(cache, "budget", 0))
+        if seq_len <= capture_threshold:
             return None
         mode = os.environ.get("FORGE_KV2_ACT_CAPTURE", "cpu").strip().lower()
         if mode in ("0", "off", "false", "none", "disable", "disabled"):
@@ -1331,7 +1335,29 @@ class _GenerationMixin:
                 due = (ctr % _KV_COMPACT_EVERY) == 0
                 if not (over or due):
                     return past_kv
-            return compact(past_kv)
+            logical_lens = {}
+            if isinstance(past_kv, (list, tuple)):
+                for i, e in enumerate(past_kv):
+                    if (isinstance(e, tuple) and len(e) == 2
+                            and torch.is_tensor(e[0]) and e[0].dim() >= 3):
+                        logical_lens[i] = int(getattr(
+                            e[0], "_forge_logical_len", e[0].shape[-2]))
+            compacted = compact(past_kv)
+            # Physical eviction must not rewind RoPE time. Re-stamp each
+            # surviving K tensor with the logical pre-compaction length;
+            # Attention concatenation increments that metadata per token.
+            if isinstance(compacted, (list, tuple)):
+                for i, logical_len in logical_lens.items():
+                    if i >= len(compacted):
+                        continue
+                    e = compacted[i]
+                    if (isinstance(e, tuple) and len(e) == 2
+                            and torch.is_tensor(e[0])):
+                        try:
+                            e[0]._forge_logical_len = logical_len
+                        except Exception:
+                            pass
+            return compacted
         except Exception as e:
             self._log(f"KV compaction skipped (strategy error): {e}",
                       level="warn")

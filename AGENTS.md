@@ -2188,12 +2188,19 @@ D:\windsurf\ForgeAI\venv\Scripts\python.exe D:\windsurf\ForgeAI\scripts\bench_lo
   (`data/eval/`), no lm_eval dep. Baseline report →
   `results/external_eval_v2.json`; `--compare` gates regressions.
 - **A2 dormant-zoo honesty** (`forge/engine/kv_backend.py`): only
-  beacon/anchor/metakv/flux/kvsquared are decode-live (`compact_past_kv`
-  seam); every other KV strategy is a bookkeeping object whose `info()`
-  reports `decode_live: False`. `kvsquared` now has live shared-position
-  multi-layer eviction plus zero-cost stage-2 activation replay wired into
-  normal and chunked prefill (capture is pinned-CPU by default,
+  beacon/anchor/metakv/flux/kvsquared/snapkv are decode-live
+  (`compact_past_kv` seam); every other KV strategy is a bookkeeping
+  object whose `info()` reports `decode_live: False`. `kvsquared` has live
+  shared-position multi-layer eviction plus zero-cost stage-2 activation
+  replay wired into engine prefill, chunked prefill, and the production
+  `StandardDecoding` prefill path (capture is pinned-CPU by default,
   `FORGE_KV2_ACT_CAPTURE=cpu|gpu|off`, cap `FORGE_KV2_ACT_MAX_MB=2048`).
+  `snapkv` implements observation-window prefill compression through the
+  same functional-cache seam, reusing the KV² capture when available.
+  Eviction survivors keep original RoPE keys; `_forge_logical_len`
+  metadata now carries pre-compaction sequence time across decode so new
+  tokens do not rewind positions. Needle harness:
+  `scripts/bench_kv_needle.py` (JSONL `.devin/kv_needle_results.jsonl`).
   `CudaGraphRunner` dead path removed; `use_spec_attn` flag deleted from
   all six plumbing sites.
 - **A4 fla kernels** (`forge/keys/attention/fla_delta.py`): KDA +

@@ -4651,3 +4651,13 @@ Next high-value steps:
 1. Finish full unit validation; commit and push.
 2. Benchmark KV2 vs SnapKV needle retrieval at 2-10% budgets on real checkpoint before promoting defaults.
 3. Ark port-first design/test after KV2 numbers are known.
+
+## 2026-12-06 KV live-compaction completion notes
+- SnapKV is now decode-live through the same `compact_past_kv` functional-cache seam as KV2. It uses KV2 activation replay when capture exists and otherwise falls back to observation-window surrogate-key norms; the old import-time error is gone.
+- StandardDecoding production prefill now accepts engine-provided capture callbacks; without this, ordinary `generate()` bypassed `_prefill()` and KV2 activation replay never ran.
+- Logical-position fix: compacting KV no longer rewinds RoPE. `_forge_logical_len` rides on K tensors and increments through decode concatenation. This is required for correct quality comparisons.
+- GUI activation catalog was stale for three OpenSet flags; fixed.
+- Needle harness command used on RTX 5070:
+  `python scripts/bench_kv_needle.py --ckpt research/checkpoints/lfm3_1p7b_cc --config-name lfm3_1p7b --ctx 1024 --depths 0.1,0.5,0.9 --budgets 0.02,0.05,0.10 --strategies standard,snapkv,kvsquared --max-new-tokens 10`
+- Current small-grid result after logical-position fix: standard 9/9, snapkv 1/9, kvsquared 2/9 exact passkey hits. Treat as a smoke/quality probe, not a paper-grade benchmark: one seed, one checkpoint, 10 generated tokens, repeated compaction during 10 decode steps, and many near-misses. Need broader seeds/contexts before making claims.
+- Full CPU suite completed before some fixes: 4055 passed, 15 skipped, 10 failed. Two failures were fixed afterward (distill stale expectation; GUI catalog drift). Remaining triage-needed failures: r39 draft_len, r49 cispo/etr, r60 exgrpo entropy, research import ratchet, round32 fused gemm, sandbox env scrub, thinking-pipeline default decoding.

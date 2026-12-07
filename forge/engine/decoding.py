@@ -300,6 +300,7 @@ class StandardDecoding(DecodingStrategy):
                  stop=None, tokenizer=None,
                  kv_compact=None, suffix_mem=None,
                  cancel_check=None, seed: int | None = None,
+                 prefill_capture_begin=None, prefill_capture_finish=None,
                  **_ignored):
         ids = input_ids.clone()
         # EOS detection: check model attr, config, then known defaults
@@ -395,19 +396,29 @@ class StandardDecoding(DecodingStrategy):
                     "cache — falling back to functional KV", kvq_mode,
                     exc_info=True)
                 prealloc_cache = None
+        capture = (prefill_capture_begin(ids.shape[1], ids.shape[0])
+                   if callable(prefill_capture_begin) else None)
+        try:
+            with torch.inference_mode():
+                if prealloc_cache is not None:
+                    prealloc_cache.reset()
+                    out = model(ids, preallocated_cache=prealloc_cache,
+                                use_cache=True, logits_last_only=True)
+                    logits, _ = unpack_output_with_kv(out)
+                    past_kv = None
+                else:
+                    out = model(ids, use_cache=True, logits_last_only=True)
+                    logits, past_kv = unpack_output_with_kv(out)
+                if needs_kv_clone:
+                    logits = logits.clone()
+                    past_kv = _clone_state_tree(past_kv)
+        except Exception:
+            if capture is not None:
+                capture.close()
+            raise
+        if callable(prefill_capture_finish):
+            prefill_capture_finish(capture, past_kv)
         with torch.inference_mode():
-            if prealloc_cache is not None:
-                prealloc_cache.reset()
-                out = model(ids, preallocated_cache=prealloc_cache,
-                            use_cache=True, logits_last_only=True)
-                logits, _ = unpack_output_with_kv(out)
-                past_kv = None
-            else:
-                out = model(ids, use_cache=True, logits_last_only=True)
-                logits, past_kv = unpack_output_with_kv(out)
-            if needs_kv_clone:
-                logits = logits.clone()
-                past_kv = _clone_state_tree(past_kv)
             # R65: a prompt that already overflows the KV budget is
             # compacted before decode (the strategy no-ops when T fits).
             if kv_compact is not None:
