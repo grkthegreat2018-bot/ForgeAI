@@ -543,7 +543,8 @@ def compress_kv_shared(entries: list[tuple[int, torch.Tensor, torch.Tensor]],
                 for idx, _k, _v in entries:
                     attns = replay_fns[idx](positions)
                     recon_scores.append(aggregate_reconstruction(attns, L))
-                final_scores = torch.stack(recon_scores).mean(dim=0)
+                final_scores = (torch.stack(recon_scores).mean(dim=0)
+                                / max(1, positions.numel()))
                 if query_tail:
                     # Hybrid KV² objective: broad reconstruction importance
                     # plus the terminal observation/query window that decode
@@ -558,7 +559,8 @@ def compress_kv_shared(entries: list[tuple[int, torch.Tensor, torch.Tensor]],
                     for idx, _k, _v in entries:
                         attns = replay_fns[idx](qtail)
                         query_scores.append(aggregate_reconstruction(attns, L))
-                    query_shared = torch.stack(query_scores).mean(dim=0)
+                    query_shared = (torch.stack(query_scores).mean(dim=0)
+                                    / max(1, qtail.numel()))
                     try:
                         weight = float(os.environ.get(
                             "FORGE_KV2_QUERY_TAIL_WEIGHT", "0.65"))
