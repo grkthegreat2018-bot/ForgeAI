@@ -172,6 +172,12 @@ FIELDS: tuple[FieldSpec, ...] = (
     # Caching
     FieldSpec("use_prefix_cache", "Prefix cache (LRU)", "bool", "Caching",
               "Cache KV for repeated prompt prefixes — big win for chat/agent system prompts."),
+    FieldSpec("use_cost_aware_prefix_cache", "Cost-aware prefix cache", "bool", "Caching",
+              "OpenSet-style hit-rate × token-cost eviction for chunked prefix reuse."),
+    FieldSpec("use_disk_prefix_cache", "Disk resume prefix cache", "bool", "Caching",
+              "Sealed atomic on-disk prefix resume files for agent-loop restart."),
+    FieldSpec("use_resource_policy", "Resource policy guard", "bool", "Caching",
+              "OpenSet-style memory/context policy checks before activation."),
     FieldSpec("use_learned_prefix_cache", "Learned prefix cache", "bool", "Caching",
               "ML-eviction prefix cache (18-47% size cut vs LRU)."),
     FieldSpec("use_chunked_prefix_cache", "Chunked prefix cache", "bool", "Caching",
