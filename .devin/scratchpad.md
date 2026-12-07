@@ -4669,3 +4669,8 @@ Next high-value steps:
 - Updated stale tests: sparse speculative draft accounting now uses a non-clipped max_new_tokens case; LoopConfig expectation matches intentional honest `standard` default with MTP upgrade only when checkpoint support exists.
 - Isolated ForgeQuant fused-GEMM test from leaked global TF32 state.
 - Focused validation after fixes: 138/138 passed across r39/r49/r60/research-ratchet/thinking/round32/sandbox files.
+
+## 2026-12-06 KV needle diagnosis
+- Added first-compaction needle-survivor instrumentation to `scripts/bench_kv_needle.py`.
+- At ctx1024/depth0.5/budget10%, both SnapKV and KV2 retained 16/18 needle-sentence token positions in the first compaction, yet outputs remained wrong (`snapkv` partial prefix, `kvsquared` near-miss with inserted digits).
+- Interpretation: first-pass importance scoring is not the dominant failure. Suspect degradation during repeated generated-token compactions: after the first compaction, physical positions no longer map to original prefill positions, activation replay is discarded, and fallback KeyDiff scores cannot distinguish needle positions. Correct fix likely needs persistent per-survivor logical position metadata and hybrid scoring that can keep exact prefill evidence while accounting for newly generated tail tokens.
