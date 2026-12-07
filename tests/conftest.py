@@ -24,6 +24,21 @@ from forge.config import get_config
 
 CUDA_AVAILABLE = torch.cuda.is_available()
 
+# ── Process-global numerics hygiene ────────────────────────────────────────
+# Engine construction enables TF32 process-wide for speed. Left on, it
+# silently loosens every later fp32 comparison — the source of several
+# order-dependent failures (round32 quant, nlrq hint4, kv2 fused paths).
+# Restore the session-start flags after every test.
+_TF32_AT_START = (torch.backends.cuda.matmul.allow_tf32,
+                  torch.backends.cudnn.allow_tf32)
+
+
+@pytest.fixture(autouse=True)
+def _restore_tf32_flags():
+    yield
+    (torch.backends.cuda.matmul.allow_tf32,
+     torch.backends.cudnn.allow_tf32) = _TF32_AT_START
+
 # ── GPU-first config fixtures ──────────────────────────────────────────────
 
 
