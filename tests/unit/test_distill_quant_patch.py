@@ -112,7 +112,8 @@ def test_collate_teacher_logp_alignment():
 def test_collate_no_teacher_logp_returns_none():
     exs = [{"input_ids": [1, 2], "labels": [1, 2]}]
     _ids, _labels, _attn, rw, tlp = collate_batch(exs, pad_id=0, device="cpu")
-    assert tlp is None and rw.item() == 1.0
+    # all-default rewards are represented as None to avoid a device sync
+    assert tlp is None and rw is None
 
 
 # --------------------------------------------------------------------------
