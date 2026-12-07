@@ -5,6 +5,7 @@ reallocation, reconstruction aggregation, compress_kv lossless/eviction
 behavior, and the online KVSquaredKVCache wrapper.
 """
 
+import pytest
 import torch
 
 from forge.engine.kv.kv2_kv import (
@@ -509,6 +510,37 @@ def test_compacted_cache_preserves_logical_rope_position_metadata():
     pos2 = getattr(past3[2][0], "_forge_positions", None)
     assert torch.is_tensor(pos2)
     assert pos2.numel() == past3[2][0].shape[-2]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(),
+                    reason="fused QK-norm+RoPE path is CUDA-only")
+def test_fused_rope_qknorm_decode_keeps_functional_past(monkeypatch):
+    """FORGE_FUSED_ROPE_QKNORM=1 used to skip the functional-cache concat,
+    so decode attended only to the new token (logit error ~1.6)."""
+    from forge.model_loader import unpack_output_with_kv
+
+    # Engine construction elsewhere in the suite enables TF32 globally;
+    # keep this comparison in full fp32 so the tolerance stays meaningful.
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
+    monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
+    torch.manual_seed(19)
+    model = _tiny_capture_model().cuda()
+    for blk in model.blocks:
+        a = getattr(blk, "attn", None)
+        if a is not None and getattr(a, "use_qk_norm", False):
+            with torch.no_grad():
+                a.q_norm.weight.mul_(1.37)
+                a.k_norm.weight.mul_(0.81)
+            a._qk_norm_identity = False
+    ids = torch.randint(0, 256, (1, 12), device="cuda")
+    with torch.no_grad():
+        full, _ = unpack_output_with_kv(model(ids, use_cache=True))
+        monkeypatch.setenv("FORGE_FUSED_ROPE_QKNORM", "1")
+        _l, past = unpack_output_with_kv(model(ids[:, :11], use_cache=True))
+        dec, past2 = unpack_output_with_kv(
+            model(ids[:, 11:], past_key_values=past, use_cache=True))
+    assert torch.allclose(dec[:, -1].float(), full[:, -1].float(), atol=1e-4)
+    assert getattr(past2[2][0], "_forge_logical_len", None) == 12
 
 
 def test_engine_chunked_prefill_wires_activation_replay_into_kvsquared():

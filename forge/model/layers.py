@@ -427,7 +427,7 @@ class GroupedQueryAttention(nn.Module):
                         return self._finish_attn(x, out, gate_logits), None
                     k, v = preallocated_cache.kv_slice(
                         layer_idx, total_len)
-        elif past_key_value is not None and not _use_fused:
+        elif past_key_value is not None:
             logical_past_len = int(getattr(
                 past_key_value[0], "_forge_logical_len",
                 past_key_value[0].shape[-2]))
