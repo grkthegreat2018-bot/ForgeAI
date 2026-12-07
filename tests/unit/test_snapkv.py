@@ -64,6 +64,22 @@ def test_snapkv_activation_replay_prefers_observation_heavy_hitters():
     assert cache.stage2_compactions == 1
     assert cache.info()["activation_replay_pending"] is False
 
+    # Repeat compaction after one generated token. `_forge_positions` maps
+    # compressed slots back to original prefill positions; cached exact
+    # prefill importance must therefore still protect the needle instead of
+    # treating slot indices as original token indices.
+    first_keep = cache.last_keep_positions.clone()
+    k2 = torch.cat([out[0][0], torch.randn(1, 1, 1, 4)], dim=2)
+    v2 = torch.cat([out[0][1], torch.randn(1, 1, 1, 4)], dim=2)
+    positions = torch.cat([first_keep, torch.tensor([T])])
+    k2._forge_positions = positions
+    out2 = cache.compact_past_kv([(k2, v2)])
+    surviving = positions[cache.last_keep_positions]
+    assert needle in surviving.tolist()
+    assert T in surviving.tolist()
+    assert cache.stage2_compactions == 2
+    assert out2[0][0].shape[-2] == 6
+
 
 def _tiny_capture_model():
     from forge.config import get_config

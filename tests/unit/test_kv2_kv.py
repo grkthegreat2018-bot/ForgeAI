@@ -280,6 +280,42 @@ def test_kvsquared_compact_past_kv_shared_positions_and_passthrough():
     assert (out[0][0][0, 0, 1:, 0] > out[0][0][0, 0, :-1, 0]).all()
 
 
+def test_kvsquared_cached_prefill_importance_survives_repeat_compaction():
+    cache = KVSquaredKVCache(budget=6, obs_window=2,
+                             n_kv_heads=1, head_dim=4,
+                             device="cpu", dtype=torch.float32)
+    T = 20
+    needle = 3
+    k = torch.randn(1, 1, T, 4)
+    v = torch.randn_like(k)
+
+    def replay(positions):
+        attn = torch.full((1, 1, positions.numel(), T), 0.001)
+        attn[:, :, :, needle] = 1.0
+        return [attn / attn.sum(dim=-1, keepdim=True)]
+
+    cache.set_activation_replays({0: replay}, T)
+    out = cache.compact_past_kv([(k, v)])
+    first_keep = cache.last_keep_positions.clone()
+    assert needle in first_keep.tolist()
+    assert cache._prefill_importance is not None
+    assert cache.info()["activation_replay_pending"] is False
+
+    # Simulate the engine's post-compaction metadata plus one generated
+    # token. The cached exact prefill score must be gathered through those
+    # original positions, not through compressed slot indices.
+    k2 = torch.cat([out[0][0], torch.randn(1, 1, 1, 4)], dim=2)
+    v2 = torch.cat([out[0][1], torch.randn(1, 1, 1, 4)], dim=2)
+    positions = torch.cat([first_keep, torch.tensor([T])])
+    k2._forge_positions = positions
+    out2 = cache.compact_past_kv([(k2, v2)])
+    surviving = positions[cache.last_keep_positions]
+    assert needle in surviving.tolist()
+    assert T in surviving.tolist()
+    assert cache.stage2_compactions == 2
+    assert out2[0][0].shape[-2] == 6
+
+
 def _tiny_capture_model():
     from forge.config import get_config
     from forge.model_loader import ConfigurableResearchLLM

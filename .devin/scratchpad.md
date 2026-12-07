@@ -4679,3 +4679,8 @@ Next high-value steps:
 - `_forge_positions` now accompanies `_forge_logical_len`: compaction maps kept physical slots back to original stream positions, and attention concatenation appends the logical positions of newly generated tokens.
 - Regression test verifies first-compaction survivor positions remain within the original prefill span and the next generated token receives the logical end position.
 - This is only the foundation for correct repeated compaction; replay-aware rescoring still must use these positions rather than treating compressed slots as original token indices.
+
+## 2026-12-07 position-aware cached KV importance
+- SnapKV and KV2 now cache the small exact prefill-importance vector from the first activation-replay compaction, release the large replay closures, and gather that vector through `_forge_positions` on later compactions. Generated positions outside prefill receive maximum exact-score priority rather than being falsified by stale replay.
+- Regression coverage: repeated-compaction tests for both SnapKV and KV2 verify needle survival through compressed-slot remapping; focused suites 27/27 passed.
+- Needle instrumentation now separates whole-needle survival from approximate passkey-token survival. At ctx1024/depth0.5/budget10% first compaction retained 16/18 needle tokens but only 3/5 (SnapKV) or 4/5 (KV2) passkey tokens, showing initial contiguous-span preservation is the dominant quality failure.

@@ -448,7 +448,10 @@ def compress_kv_shared(entries: list[tuple[int, torch.Tensor, torch.Tensor]],
                        compression_ratio: float, chunk_size: int = 4096,
                        top_ratio: float | None = None, keep_tail: int = 128,
                        replay_fns: dict[int, object] | None = None,
-                       adaptive: bool = False):
+                       adaptive: bool = False,
+                       cache_positions: torch.Tensor | None = None,
+                       cached_scores: torch.Tensor | None = None,
+                       return_scores: bool = False):
     """KV² compression with one survivor set shared across attention layers.
 
     ``entries`` is a list of ``(layer_index, keys, values)`` whose K/V tensors
@@ -460,14 +463,20 @@ def compress_kv_shared(entries: list[tuple[int, torch.Tensor, torch.Tensor]],
     than silently mixing two scoring semantics.
     """
     if not entries:
-        return [], torch.empty(0, dtype=torch.long), False
+        empty = ([], torch.empty(0, dtype=torch.long), False)
+        return empty + (None,) if return_scores else empty
     first = entries[0][1]
     L = first.shape[-2]
     device = first.device
     target = max(int(round(L * (1 - compression_ratio))), 1)
     if compression_ratio <= 0.0 or L <= target:
         pos = torch.arange(L, device=device)
-        return entries, pos, False
+        out = (entries, pos, False)
+        return out + (None,) if return_scores else out
+    if cache_positions is None or cache_positions.numel() != L:
+        cache_pos = torch.arange(L, device=device)
+    else:
+        cache_pos = cache_positions.to(device)
 
     proxies = [keydiff_scores(k).float().mean(dim=(0, 1))
                for _idx, k, _v in entries]
@@ -477,24 +486,38 @@ def compress_kv_shared(entries: list[tuple[int, torch.Tensor, torch.Tensor]],
               if adaptive else ratio)
     positions = select_positions(proxy_shared, chunk_size, ratios)
 
-    complete_replay = (replay_fns is not None
-                       and all(idx in replay_fns for idx, _k, _v in entries))
-    if replay_fns is not None and not complete_replay:
-        logger.warning("KV2 activation replay coverage is partial; using "
-                       "KeyDiff-only scoring for this compaction")
     final_scores = None
     used_replay = False
-    if complete_replay and positions.numel() > 0:
-        try:
-            recon_scores = []
-            for idx, _k, _v in entries:
-                attns = replay_fns[idx](positions)
-                recon_scores.append(aggregate_reconstruction(attns, L))
-            final_scores = torch.stack(recon_scores).mean(dim=0)
-            used_replay = True
-        except Exception as e:  # eviction must still happen — degrade honestly
-            logger.warning("KV2 activation replay failed; falling back to "
-                           "KeyDiff-only scoring: %s", e)
+    if cached_scores is not None:
+        # Exact reconstruction importance over original prefill positions is
+        # static. Gather it through `_forge_positions`; positions introduced
+        # after prefill (generated tokens) receive the maximum exact score
+        # because replay cannot falsify them and the tail usually needs them.
+        full = cached_scores.to(device=device, dtype=torch.float32)
+        valid = cache_pos < full.numel()
+        final_scores = torch.zeros(L, device=device, dtype=torch.float32)
+        if bool(valid.any()):
+            final_scores[valid] = full[cache_pos[valid]]
+        if bool((~valid).any()):
+            final_scores[~valid] = float(full.max().item()) if full.numel() else 0.0
+        used_replay = True
+    else:
+        complete_replay = (replay_fns is not None
+                           and all(idx in replay_fns for idx, _k, _v in entries))
+        if replay_fns is not None and not complete_replay:
+            logger.warning("KV2 activation replay coverage is partial; using "
+                           "KeyDiff-only scoring for this compaction")
+        if complete_replay and positions.numel() > 0:
+            try:
+                recon_scores = []
+                for idx, _k, _v in entries:
+                    attns = replay_fns[idx](positions)
+                    recon_scores.append(aggregate_reconstruction(attns, L))
+                final_scores = torch.stack(recon_scores).mean(dim=0)
+                used_replay = True
+            except Exception as e:  # eviction must still happen — degrade honestly
+                logger.warning("KV2 activation replay failed; falling back to "
+                               "KeyDiff-only scoring: %s", e)
     if final_scores is None:
         final_scores = proxy_shared
 
@@ -502,7 +525,8 @@ def compress_kv_shared(entries: list[tuple[int, torch.Tensor, torch.Tensor]],
     keep_pos = mask.nonzero(as_tuple=True)[0]
     compressed = [(idx, k[:, :, keep_pos], v[:, :, keep_pos])
                   for idx, k, v in entries]
-    return compressed, keep_pos, used_replay
+    out = (compressed, keep_pos, used_replay)
+    return out + (final_scores,) if return_scores else out
 
 
 def compress_kv(keys: torch.Tensor, values: torch.Tensor,
@@ -587,6 +611,7 @@ class KVSquaredKVCache:
         self._activation_replays = {}
         self._activation_replay_len = 0
         self._activation_replay_meta = {}
+        self._prefill_importance = None
 
     def init(self, n_heads: int, head_dim: int, n_kv_heads: int,
              max_seq_len: int, device: str, dtype: torch.dtype):
@@ -704,7 +729,8 @@ class KVSquaredKVCache:
                     and all(idx in self._activation_replays
                             for idx, _k, _v in entries)):
                 replay_fns = self._activation_replays
-            compressed, keep, used_replay = compress_kv_shared(
+            cache_positions = getattr(entries[0][1], "_forge_positions", None)
+            compressed, keep, used_replay, final_scores = compress_kv_shared(
                 entries,
                 compression_ratio=ratio,
                 chunk_size=self.chunk_size,
@@ -712,7 +738,18 @@ class KVSquaredKVCache:
                 keep_tail=self.obs_window,
                 replay_fns=replay_fns,
                 adaptive=self.adaptive,
+                cache_positions=cache_positions,
+                cached_scores=self._prefill_importance,
+                return_scores=True,
             )
+            if (used_replay and self._prefill_importance is None
+                    and final_scores is not None
+                    and final_scores.numel() == seq_len
+                    and self._activation_replay_len == seq_len):
+                # The exact reconstruction importance of prefill positions is
+                # static. Keep only this small vector and release the large
+                # activation/replay closures at the end of the compaction.
+                self._prefill_importance = final_scores.detach().cpu().clone()
             for layer_idx, k_out, v_out in compressed:
                 out[layer_idx] = (k_out, v_out)
             self.evictions += 1
@@ -743,6 +780,7 @@ class KVSquaredKVCache:
         self.evictions = 0
         self.stage2_compactions = 0
         self.last_keep_positions = None
+        self._prefill_importance = None
         self.clear_activation_replays()
 
     def info(self) -> dict:
@@ -756,6 +794,7 @@ class KVSquaredKVCache:
             "adaptive": self.adaptive,
             "compact_over": self.compact_over,
             "stage2_reconstruction": self.replay_fn is not None or replay_pending,
+            "activation_replay_pending": replay_pending,
             "activation_replay_layers": sorted(self._activation_replays),
             "activation_replay_len": self._activation_replay_len,
             "stage2_compactions": self.stage2_compactions,

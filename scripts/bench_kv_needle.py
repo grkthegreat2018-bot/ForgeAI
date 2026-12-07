@@ -88,19 +88,24 @@ def tune_cache(eng, strategy: str, total_budget: int) -> None:
     cache.activation_capture_threshold = total_budget
 
 
-def needle_span(tok, ctx_len: int, depth: float, passkey: str) -> tuple[int, int]:
-    """Token span of the needle sentence inside build_needle_ids."""
-    needle = f"\nThe secret access code is {passkey}. Remember this code exactly.\n"
+def needle_span(tok, ctx_len: int, depth: float, passkey: str):
+    """Needle-sentence and approximate passkey token spans."""
+    prefix = "\nThe secret access code is "
+    needle = f"{prefix}{passkey}. Remember this code exactly.\n"
     needle_len = len(_ids(tok, needle))
+    pass_start = len(_ids(tok, prefix))
+    pass_end = len(_ids(tok, prefix + passkey))
     question_len = len(_ids(tok, "\nQuestion: What is the secret access code? Answer with only the code.\nAnswer:"))
     body_len = ctx_len - question_len
     insert_at = int(body_len * depth)
     before_len = max(0, insert_at - needle_len // 2)
-    return before_len, before_len + needle_len
+    return ((before_len, before_len + needle_len),
+            (before_len + pass_start, before_len + pass_end))
 
 
 def run_case(eng, ids: torch.Tensor, passkey: str, max_new_tokens: int,
-             needle_range: tuple[int, int] | None = None) -> dict:
+             needle_range: tuple[int, int] | None = None,
+             passkey_range: tuple[int, int] | None = None) -> dict:
     cache = getattr(eng, "kv_cache", None)
     if hasattr(cache, "clear"):
         cache.clear()  # per-case counters/state; live KV itself is per-request
@@ -148,10 +153,19 @@ def run_case(eng, ids: torch.Tensor, passkey: str, max_new_tokens: int,
         needle_token_count = max(0, needle_range[1] - needle_range[0])
         needle_hit_positions = int(((keep >= needle_range[0])
                                     & (keep < needle_range[1])).sum().item())
+    passkey_hit_positions = 0
+    passkey_token_count = 0
+    if first_keep and passkey_range is not None:
+        keep = first_keep[0]
+        passkey_token_count = max(0, passkey_range[1] - passkey_range[0])
+        passkey_hit_positions = int(((keep >= passkey_range[0])
+                                     & (keep < passkey_range[1])).sum().item())
     return {
         "hit": passkey.lower() in text.lower(),
         "needle_survivors": needle_hit_positions,
         "needle_tokens": needle_token_count,
+        "passkey_survivors": passkey_hit_positions,
+        "passkey_tokens": passkey_token_count,
         "answer": text.strip().replace("\n", " ")[:120],
         "elapsed_s": round(elapsed, 3),
         "kv_len_max": max(kv_lens) if kv_lens else ids.shape[1],
@@ -213,8 +227,10 @@ def main() -> None:
                 passkey = f"KX{args.seed}{int(depth * 100)}{int(frac * 1000)}Z"
                 ids = build_needle_ids(eng.tokenizer, args.ctx, depth, passkey)
                 try:
+                    needle_r, passkey_r = needle_span(
+                        eng.tokenizer, args.ctx, depth, passkey)
                     r = run_case(eng, ids, passkey, args.max_new_tokens,
-                                 needle_span(eng.tokenizer, args.ctx, depth, passkey))
+                                 needle_r, passkey_r)
                 except Exception as e:
                     r = {"error": type(e).__name__ + ": " + str(e)[:160]}
                 rec = {

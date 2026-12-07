@@ -61,6 +61,7 @@ class SnapKVCache:
         self._activation_replays = {}
         self._activation_replay_len = 0
         self._activation_replay_meta = {}
+        self._prefill_importance = None
 
     def init(self, n_heads: int, head_dim: int, n_kv_heads: int,
              max_seq_len: int, device: str, dtype: torch.dtype):
@@ -191,21 +192,51 @@ class SnapKVCache:
             self.attention_scores[:, :, :total][:, :, keep]
         self.seq_len = new_seq_len
 
-    def _shared_importance(self, entries, seq_len: int, replay_fns=None):
-        """Return per-position importance shared across one layer group."""
+    def _shared_importance(self, entries, seq_len: int, replay_fns=None,
+                           positions: torch.Tensor | None = None,
+                           replay_len: int = 0):
+        """Return per-position importance shared across one layer group.
+
+        ``positions`` maps physical slots in the possibly-compacted cache
+        back to original prefill token positions. Replay attention is
+        therefore gathered by original position, not by compressed-slot
+        index; generated positions outside the captured prefill receive
+        the maximum exact score so the recent tail is not accidentally
+        evicted by stale evidence.
+        """
         device = entries[0][1].device
-        if replay_fns:
-            qpos = torch.arange(max(0, seq_len - self.obs_window), seq_len,
+        if positions is None or positions.numel() != seq_len:
+            positions = torch.arange(seq_len, device=device)
+        else:
+            positions = positions.to(device)
+        if self._prefill_importance is not None:
+            full = self._prefill_importance.to(device=device, dtype=torch.float32)
+            valid = positions < full.numel()
+            scores = torch.zeros(seq_len, device=device, dtype=torch.float32)
+            if bool(valid.any()):
+                scores[valid] = full[positions[valid]]
+            if bool((~valid).any()):
+                scores[~valid] = float(full.max().item()) if full.numel() else 0.0
+            return scores, True
+        if replay_fns and replay_len > 0:
+            qpos = torch.arange(max(0, replay_len - self.obs_window), replay_len,
                                 device=device)
             total = None
             for idx, _k, _v in entries:
                 out = replay_fns[idx](qpos)
                 attn = out[0] if isinstance(out, (list, tuple)) else out
-                if attn.shape[-1] != seq_len or attn.shape[-2] != qpos.numel():
+                if attn.shape[-1] != replay_len or attn.shape[-2] != qpos.numel():
                     raise ValueError(
                         f"SnapKV replay shape {tuple(attn.shape)} does not match "
-                        f"({qpos.numel()}, {seq_len})")
-                layer = attn.float().sum(dim=(0, 1, 2))
+                        f"({qpos.numel()}, {replay_len})")
+                full = attn.float().sum(dim=(0, 1, 2))
+                valid = positions < replay_len
+                layer = torch.zeros(seq_len, device=device, dtype=torch.float32)
+                if bool(valid.any()):
+                    layer[valid] = full[positions[valid]]
+                if bool((~valid).any()):
+                    fill = float(full.max().item()) if full.numel() else 0.0
+                    layer[~valid] = fill
                 total = layer if total is None else total + layer
             return total / len(entries), True
 
@@ -242,17 +273,27 @@ class SnapKVCache:
             if seq_len <= self.max_capacity:
                 continue
             replay_fns = None
+            positions = getattr(entries[0][1], "_forge_positions", None)
             if (self._activation_replays
-                    and self._activation_replay_len == seq_len
                     and all(idx in self._activation_replays
                             for idx, _k, _v in entries)):
                 replay_fns = self._activation_replays
             try:
                 scores, used_replay = self._shared_importance(
-                    entries, seq_len, replay_fns)
+                    entries, seq_len, replay_fns, positions,
+                    self._activation_replay_len)
             except Exception:
                 scores, used_replay = self._shared_importance(
-                    entries, seq_len, None)
+                    entries, seq_len, None, positions,
+                    self._activation_replay_len)
+
+            if (used_replay and self._prefill_importance is None
+                    and self._activation_replay_len == seq_len):
+                # Observation-query importance over prefill positions is
+                # static. Cache the small [seq_len] vector and release the
+                # much larger activation/replay closures immediately.
+                self._prefill_importance = scores.detach().cpu().clone()
+                self.clear_activation_replays()
 
             tail = min(self.obs_window, seq_len)
             cand_end = seq_len - tail
@@ -275,8 +316,6 @@ class SnapKVCache:
                 self.stage2_compactions += 1
             changed = True
 
-        if changed:
-            self.clear_activation_replays()
         return type(past_kv)(out) if isinstance(past_kv, tuple) else out
 
     def get(self) -> tuple[torch.Tensor, torch.Tensor]:
@@ -296,6 +335,7 @@ class SnapKVCache:
         self.evictions = 0
         self.stage2_compactions = 0
         self.last_keep_positions = None
+        self._prefill_importance = None
         self.clear_activation_replays()
 
     def info(self) -> dict:
