@@ -715,7 +715,9 @@ class GRPOTrainer:
             try:
                 out = model(batch_ids, attention_mask=attn_mask,
                             return_hidden=True)
-                return model, out[2], True
+                if isinstance(out, (tuple, list)) and len(out) >= 3:
+                    return model, out[2], True
+                return model, out[0], False
             except TypeError:
                 out = model(batch_ids, attention_mask=attn_mask)
                 return model, out[0], False
@@ -765,7 +767,7 @@ class GRPOTrainer:
         if not missing:
             return
         max_seq = max(s["ids"].shape[1] for s in missing)
-        pad_id = self.tokenizer.pad_token_id or 0
+        pad_id = getattr(self.tokenizer, "pad_token_id", None) or 0
         batch_ids = torch.full((len(missing), max_seq), pad_id,
                                dtype=torch.long, device=self.device)
         attn_mask = torch.zeros_like(batch_ids)
@@ -1137,7 +1139,7 @@ class GRPOTrainer:
                 # forwards — same per-token logits (causal + right-pad
                 # attention mask keeps padded slots invisible).
                 max_seq = max(s["ids"].shape[1] for s in seqs)
-                pad_id = self.tokenizer.pad_token_id or 0
+                pad_id = getattr(self.tokenizer, "pad_token_id", None) or 0
                 batch_ids = torch.full((len(seqs), max_seq), pad_id,
                                        dtype=torch.long, device=self.device)
                 attn_mask = torch.zeros_like(batch_ids)

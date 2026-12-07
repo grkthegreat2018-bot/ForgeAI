@@ -440,19 +440,28 @@ class TestForgeQuant:
         torch.manual_seed(0)
         in_f, out_f = 2048, 1024
         w = torch.randn(out_f, in_f) * 0.05
-        for rot in (False, True):
-            lin = ForgeQuantLinear(in_f, out_f, group_size=128, sparse_ratio=0.10, use_rotation=rot)
-            lin.load_from_weight(w)
-            lin = lin.to(dev)
-            lin._cache_w = False
-            for M in (2, 8, 32):
-                x = torch.randn(M, in_f, device=dev)
-                y_f = lin._fused_gemm_forward(x)
-                lin._fused_gemv = False
-                y_d = lin(x)
-                lin._fused_gemv = True
-                rel = ((y_f - y_d).norm() / y_d.norm()).item()
-                assert rel < 1e-4, f"rot={rot} M={M} rel diff {rel:.2e}"
+        # The Triton kernel is explicitly IEEE fp32; the torch fallback
+        # inherits process-global TF32 state. Isolate that state here —
+        # several unrelated CUDA tests toggle it and must not make this
+        # numerical comparison order-dependent.
+        old_tf32 = torch.backends.cuda.matmul.allow_tf32
+        torch.backends.cuda.matmul.allow_tf32 = False
+        try:
+            for rot in (False, True):
+                lin = ForgeQuantLinear(in_f, out_f, group_size=128, sparse_ratio=0.10, use_rotation=rot)
+                lin.load_from_weight(w)
+                lin = lin.to(dev)
+                lin._cache_w = False
+                for M in (2, 8, 32):
+                    x = torch.randn(M, in_f, device=dev)
+                    y_f = lin._fused_gemm_forward(x)
+                    lin._fused_gemv = False
+                    y_d = lin(x)
+                    lin._fused_gemv = True
+                    rel = ((y_f - y_d).norm() / y_d.norm()).item()
+                    assert rel < 1e-4, f"rot={rot} M={M} rel diff {rel:.2e}"
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = old_tf32
 
 
 # ── Engine dispatch integration ────────────────────────────────────────────

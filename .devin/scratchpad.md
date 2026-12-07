@@ -4661,3 +4661,11 @@ Next high-value steps:
   `python scripts/bench_kv_needle.py --ckpt research/checkpoints/lfm3_1p7b_cc --config-name lfm3_1p7b --ctx 1024 --depths 0.1,0.5,0.9 --budgets 0.02,0.05,0.10 --strategies standard,snapkv,kvsquared --max-new-tokens 10`
 - Current small-grid result after logical-position fix: standard 9/9, snapkv 1/9, kvsquared 2/9 exact passkey hits. Treat as a smoke/quality probe, not a paper-grade benchmark: one seed, one checkpoint, 10 generated tokens, repeated compaction during 10 decode steps, and many near-misses. Need broader seeds/contexts before making claims.
 - Full CPU suite completed before some fixes: 4055 passed, 15 skipped, 10 failed. Two failures were fixed afterward (distill stale expectation; GUI catalog drift). Remaining triage-needed failures: r39 draft_len, r49 cispo/etr, r60 exgrpo entropy, research import ratchet, round32 fused gemm, sandbox env scrub, thinking-pipeline default decoding.
+
+## 2026-12-06 unit-failure triage
+- Reproduced 6 deterministic failures; round32 was order-dependent and sandbox passed standalone.
+- Fixed production robustness: GRPO pad-token fallback and short-tuple hidden-forward fallback.
+- Fixed research ratchet honestly by reusing the resident engine tokenizer in coding evaluation instead of adding another `research.tokenizer_cache` import; count back to 61.
+- Updated stale tests: sparse speculative draft accounting now uses a non-clipped max_new_tokens case; LoopConfig expectation matches intentional honest `standard` default with MTP upgrade only when checkpoint support exists.
+- Isolated ForgeQuant fused-GEMM test from leaked global TF32 state.
+- Focused validation after fixes: 138/138 passed across r39/r49/r60/research-ratchet/thinking/round32/sandbox files.

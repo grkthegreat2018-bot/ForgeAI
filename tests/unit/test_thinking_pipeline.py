@@ -91,7 +91,7 @@ def test_loop_config_v10_defaults():
     # ForgeEngine inference features
     assert cfg.use_forge_engine is True
     assert cfg.kv_cache == "spectral"
-    assert cfg.decoding == "mtp_selfspec"
+    assert cfg.decoding == "standard"  # upgraded only when mtp_head exists
     assert cfg.use_triton_conv is True
     assert cfg.use_prefix_cache is True
     # Training tricks

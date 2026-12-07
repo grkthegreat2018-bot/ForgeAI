@@ -517,9 +517,11 @@ class TestSelfSpeculativeSparse:
         model = MockDeterministicModel(vocab_size=20, token=5)
         strategy = SelfSpeculativeSparse(draft_len=3, sparse_k=64)
         prompt = torch.tensor([[1, 2, 3]])
-        strategy.generate(model, prompt, max_new_tokens=10, temperature=0.0)
-        # With draft_len=3, each iteration drafts 3 tokens.
-        # total_drafts should be a multiple of 3.
+        strategy.generate(model, prompt, max_new_tokens=8, temperature=0.0)
+        # With draft_len=3 and no terminal partial iteration, each round
+        # drafts exactly 3 tokens. (max_new_tokens=10 intentionally clips the
+        # final round to fewer drafts; counting clipped positions as full
+        # drafts would corrupt the measured acceptance rate.)
         assert strategy._total_drafts % 3 == 0, (
             f"total_drafts ({strategy._total_drafts}) should be multiple of draft_len (3)"
         )

@@ -3378,9 +3378,9 @@ class InfiniteSelfPlayLoop:
             print(f"  [CodingEval] engine wake failed: {e}")
             return {"passed": False, "error": f"wake: {e}"}
 
-        tok_src = _checkpoint_tokenizer_path(self.best_checkpoint)
-        from research.tokenizer_cache import get_tokenizer
-        tokenizer = get_tokenizer(tok_src) if tok_src else get_tokenizer()
+        tokenizer = getattr(eng, "tokenizer", None)
+        if tokenizer is None:
+            return {"passed": False, "error": "engine_tokenizer_missing"}
         cur = InfiniteCurriculum(
             model=eng.model, tokenizer=tokenizer, device=c.device,
             max_gen_tokens=c.max_gen_tokens, temperature=c.temperature,

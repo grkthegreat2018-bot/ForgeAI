@@ -1075,3 +1075,13 @@ kernel site.
 - Symptom: `test_catalog_covers_all_activation_config_fields` failed for `use_cost_aware_prefix_cache`, `use_disk_prefix_cache`, and `use_resource_policy`.
 - Root cause: ActivationConfig gained OpenSet caching/resource-policy flags without matching GUI catalog entries.
 - Resolution: added the three Caching category fields; catalog test now passes 21/21.
+
+## 2026-12-06 - GRPO tokenizer/hidden-forward mock fallbacks were fragile
+- Symptom: CISPO/ETR train-step tests raised `AttributeError` when lightweight tokenizers lacked `pad_token_id`; ExGRPO entropy raised `IndexError` for mock models that accepted `return_hidden` but returned the ordinary `(logits, loss)` tuple.
+- Root cause: GRPO probed optional tokenizer/model capabilities too rigidly instead of degrading to padding id zero and logits-path entropy.
+- Resolution: tokenizer padding now uses `getattr(..., "pad_token_id", None) or 0`; `_hidden_forward` treats short tuple returns as logits fallback. Regression coverage: R49 CISPO/ETR train-step tests and `test_exgrpo_group_entropy_values`.
+
+## 2026-12-06 - ForgeQuant fused-GEMM comparison was TF32-order dependent
+- Symptom: `test_forge_quant_fused_gemm` passed standalone but failed in broader suites with relative error around 2.8e-4.
+- Root cause: unrelated CUDA tests can leave process-global `torch.backends.cuda.matmul.allow_tf32` enabled; the Triton kernel explicitly uses IEEE fp32 while the torch dequant+matmul fallback inherits the global mode.
+- Resolution: the numerical comparison now saves, disables, and restores matmul TF32 state inside the test. This is test isolation, not a loosened tolerance.
