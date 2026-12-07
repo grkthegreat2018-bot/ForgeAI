@@ -88,24 +88,50 @@ def tune_cache(eng, strategy: str, total_budget: int) -> None:
     cache.activation_capture_threshold = total_budget
 
 
-def run_case(eng, ids: torch.Tensor, passkey: str, max_new_tokens: int) -> dict:
+def needle_span(tok, ctx_len: int, depth: float, passkey: str) -> tuple[int, int]:
+    """Token span of the needle sentence inside build_needle_ids."""
+    needle = f"\nThe secret access code is {passkey}. Remember this code exactly.\n"
+    needle_len = len(_ids(tok, needle))
+    question_len = len(_ids(tok, "\nQuestion: What is the secret access code? Answer with only the code.\nAnswer:"))
+    body_len = ctx_len - question_len
+    insert_at = int(body_len * depth)
+    before_len = max(0, insert_at - needle_len // 2)
+    return before_len, before_len + needle_len
+
+
+def run_case(eng, ids: torch.Tensor, passkey: str, max_new_tokens: int,
+             needle_range: tuple[int, int] | None = None) -> dict:
     cache = getattr(eng, "kv_cache", None)
     if hasattr(cache, "clear"):
         cache.clear()  # per-case counters/state; live KV itself is per-request
     ids = ids.to(eng.device)
+    first_keep = []
+    orig_compact = getattr(cache, "compact_past_kv", None)
+    if orig_compact is not None:
+        def spy_compact(past_kv, **kw):
+            out = orig_compact(past_kv, **kw)
+            keep = getattr(cache, "last_keep_positions", None)
+            if keep is not None and not first_keep:
+                first_keep.append(keep.detach().cpu().clone())
+            return out
+        cache.compact_past_kv = spy_compact
     torch.cuda.synchronize() if eng.device.type == "cuda" else None
     if eng.device.type == "cuda":
         torch.cuda.reset_peak_memory_stats()
     t0 = time.perf_counter()
-    out = eng.decoding.generate(
-        eng.model, ids, max_new_tokens,
-        0.0, 1.0,
-        top_k=1, repetition_penalty=1.0,
-        tokenizer=eng.tokenizer,
-        kv_compact=eng._maybe_compact_past_kv,
-        prefill_capture_begin=eng._kv2_activation_capture_begin,
-        prefill_capture_finish=eng._kv2_activation_capture_finish,
-    )
+    try:
+        out = eng.decoding.generate(
+            eng.model, ids, max_new_tokens,
+            0.0, 1.0,
+            top_k=1, repetition_penalty=1.0,
+            tokenizer=eng.tokenizer,
+            kv_compact=eng._maybe_compact_past_kv,
+            prefill_capture_begin=eng._kv2_activation_capture_begin,
+            prefill_capture_finish=eng._kv2_activation_capture_finish,
+        )
+    finally:
+        if orig_compact is not None:
+            cache.compact_past_kv = orig_compact
     if eng.device.type == "cuda":
         torch.cuda.synchronize()
     elapsed = time.perf_counter() - t0
@@ -115,8 +141,17 @@ def run_case(eng, ids: torch.Tensor, passkey: str, max_new_tokens: int) -> dict:
     kv_lens = [e[0].shape[-2] for e in prefill_kv or []
                if isinstance(e, tuple) and len(e) == 2 and torch.is_tensor(e[0])]
     cache = getattr(eng, "kv_cache", None)
+    needle_hit_positions = 0
+    needle_token_count = 0
+    if first_keep and needle_range is not None:
+        keep = first_keep[0]
+        needle_token_count = max(0, needle_range[1] - needle_range[0])
+        needle_hit_positions = int(((keep >= needle_range[0])
+                                    & (keep < needle_range[1])).sum().item())
     return {
         "hit": passkey.lower() in text.lower(),
+        "needle_survivors": needle_hit_positions,
+        "needle_tokens": needle_token_count,
         "answer": text.strip().replace("\n", " ")[:120],
         "elapsed_s": round(elapsed, 3),
         "kv_len_max": max(kv_lens) if kv_lens else ids.shape[1],
@@ -178,7 +213,8 @@ def main() -> None:
                 passkey = f"KX{args.seed}{int(depth * 100)}{int(frac * 1000)}Z"
                 ids = build_needle_ids(eng.tokenizer, args.ctx, depth, passkey)
                 try:
-                    r = run_case(eng, ids, passkey, args.max_new_tokens)
+                    r = run_case(eng, ids, passkey, args.max_new_tokens,
+                                 needle_span(eng.tokenizer, args.ctx, depth, passkey))
                 except Exception as e:
                     r = {"error": type(e).__name__ + ": " + str(e)[:160]}
                 rec = {
