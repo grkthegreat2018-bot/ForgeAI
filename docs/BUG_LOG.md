@@ -1120,3 +1120,16 @@ kernel site.
 - Fix: logical-position SWA mask from `_forge_positions`; importance scored by full-attention layers only (`FORGE_KV_SWA_SCORE=exclude`), with `window`/`causal` kept as ablations.
 - Evidence (2 seeds x 2 ctx x 3 depths x 3 budgets): needle snapkv 26->28/36, kvsquared 20->23/36; faithful windowed replay alone dropped both to 16/36. Teacher-forced KL @10% budget: snapkv 2.13->1.64, kvsquared 2.11->1.70 nats.
 - Regressions: `test_kv2_kv.py::test_activation_replay_respects_sliding_window`, `::test_capture_replay_uses_module_sliding_window`, `::test_compress_shared_score_layers_skip_excluded_replays`, `::test_sliding_window_mask_uses_logical_positions_after_compaction`.
+
+## 2026-12-07 — FusedQKNormRopeCacheWrapper: physical RoPE time, lost metadata, no SWA mask
+
+- Symptom: with `use_fused_qk_norm_rope_cache=True`, decode over a compacted functional cache diverged from the original attention forward (max logit error 0.63 on a tiny model); uncompacted decode matched (5e-7).
+- Root cause: the wrapper's functional path took `past_len = past_key_value[0].shape[-2]` (physical), never stamped `_forge_logical_len`/`_forge_positions`, and computed plain causal attention for sliding-window layers.
+- Fix (2d691d1): shared `logical_past_len()` / `stamp_kv_positions()` helpers in `forge/model/layers.py`; the wrapper delegates SWA, attention-scale and sink layers to the original forward.
+- Regressions: `test_kv2_kv.py::test_fused_wrapper_compacted_decode_matches_original`, `::test_fused_wrapper_delegates_sliding_window_layers` (CUDA-only).
+
+## 2026-12-07 — FluxLM CUDA logits nondeterministic (sparse-lift index_add_)
+
+- Symptom: `tests/unit/test_flux.py::test_cuda_forward_deterministic` failed in 4 of 5 isolated runs (both compile_dev settings).
+- Root cause: `predictmixin.py` added host-computed sparse lifts with `row.index_add_` / `ft.index_add_`; the host index arrays contain duplicates, so CUDA float atomics summed them in arrival order. Located by instrumenting `Tensor.index_add_` for duplicate-index CUDA float calls (30 per forward at one site).
+- Fix (6d5ded4): `_host_group_add` pre-sums duplicates with `np.bincount` (float64, fixed order) and writes each index once. 6/6 determinism trials pass; test_flux*.py 248/248.
