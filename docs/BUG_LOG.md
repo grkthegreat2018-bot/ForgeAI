@@ -1092,3 +1092,9 @@ kernel site.
 - Root cause: physical cache slots were treated as logical stream positions, one-shot activation evidence was discarded without preserving its small importance vector, and independent top-k eviction fragmented contiguous multi-token secrets.
 - Fix: `_forge_logical_len`/`_forge_positions` metadata, cached exact prefill importance gathered through original positions, contiguous-span eviction prior, and KV2 terminal-query reconstruction blending.
 - Evidence: focused KV suites 47/47; ctx1024 needle grid improved from SnapKV 1/9 and KV2 2/9 to SnapKV 5/9 and KV2 3/9. Residual failures remain when all passkey tokens survive, so retention is not sufficient proof of retrieval correctness.
+
+## 2026-12-07 — Sandbox env scrub missed non-secret HF configuration keys
+
+- Symptom: full CPU unit suite had one failure, `test_sandbox_escapes.py::TestFilesystemJail::test_env_scrubbed`; worker env still contained `HF_HUB_DOWNLOAD_TIMEOUT`.
+- Root cause: scrubber removed secret-pattern names such as tokens/keys but did not implement the test's conservative privacy invariant that all `HF_*` variables stay out of untrusted workers.
+- Fix: parent-side and worker-side env scrubbers now drop all `HF_*` variables. Validation: sandbox escape file 26/26 passed; prior full suite otherwise completed 4073 passed/15 skipped with this as the only failure.
