@@ -2207,12 +2207,21 @@ D:\windsurf\ForgeAI\venv\Scripts\python.exe D:\windsurf\ForgeAI\scripts\bench_lo
   `FORGE_KV_SPAN_ALPHA=1.0`; set radius 0 to disable). KV² additionally
   blends broad reconstruction with terminal-query attention by default
   (`FORGE_KV2_QUERY_TAIL=1`, weight `FORGE_KV2_QUERY_TAIL_WEIGHT=0.65`).
-  ctx1024 needle grid improved to snapkv 6/9 and kvsquared 5/9 hits
-  (5% budget: snapkv 3/3, kvsquared 2/3; 10% budget: both 3/3);
-  2% remains 0/3.
+  Sliding-window (SWA) layers under compaction (LFM3: 5 of 11 attention
+  layers, W=256): the decode SWA mask measures distance in logical stream
+  time via `_forge_positions` (`FORGE_KV_SWA_LOGICAL_MASK=1`, default), and
+  importance is scored with full-attention layers only
+  (`FORGE_KV_SWA_SCORE=exclude`, default; `causal`/`window` kept for
+  ablation). Needle grid (seeds 23+31, ctx 1024+2048, depths .1/.5/.9,
+  budgets 2/5/10%): snapkv 28/36, kvsquared 23/36 (standard 36/36); the
+  2% budget remains the weak cell. Teacher-forced fidelity harness
+  `scripts/bench_kv_fidelity.py` (KL / top-1 vs standard, JSONL
+  `.devin/kv_fidelity_results.jsonl`) complements the needle bench —
+  windowed SWA replay won on 10% fidelity but lost 10-12 needle hits.
   Wider query windows were measured and rejected: `--query-window 32`
   diluted terminal-question evidence and reduced hits. Needle harness:
-  `scripts/bench_kv_needle.py` (JSONL `.devin/kv_needle_results.jsonl`).
+  `scripts/bench_kv_needle.py` (JSONL `.devin/kv_needle_results.jsonl`,
+  rows carry `seed`/`tag`).
   `CudaGraphRunner` dead path removed; `use_spec_attn` flag deleted from
   all six plumbing sites.
 - **A4 fla kernels** (`forge/keys/attention/fla_delta.py`): KDA +

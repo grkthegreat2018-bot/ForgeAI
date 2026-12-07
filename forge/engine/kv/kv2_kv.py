@@ -212,7 +212,8 @@ def env_span_boost(scores: torch.Tensor) -> torch.Tensor:
 def activation_replay_fn(acts: torch.Tensor, w_q: torch.Tensor | None,
                          keys: torch.Tensor, n_heads: int,
                          head_dim: int, rope_fn=None,
-                         q_proj_fn=None, q_transform=None):
+                         q_proj_fn=None, q_transform=None,
+                         sliding_window: int | None = None):
     """Build a stage-2 replay_fn from stored layer-input activations.
 
     Novel composition (directive C): KV² reconstruction + CaptureKV-style
@@ -236,8 +237,12 @@ def activation_replay_fn(acts: torch.Tensor, w_q: torch.Tensor | None,
            (qk-norm + RoPE + attention scale). Takes precedence over rope_fn.
            Without either transform scores are unrotated — an honest
            approximation, documented in the module docstring.
+    sliding_window: SWA width W for sliding-attention layers (LFM3/Gemma3
+           semantics: query p sees keys j with p - W < j <= p). Without it
+           an SWA layer's replay spreads probability mass over keys the
+           real forward never attended and mis-normalizes in-window keys.
     Returns replay_fn(positions) -> [attn] with attn [B, H, S, L],
-    causal-masked exactly as the original forward was.
+    causal/window-masked exactly as the original forward was.
     """
     if q_proj_fn is None and w_q is None:
         raise ValueError("activation_replay_fn requires w_q or q_proj_fn")
@@ -261,7 +266,11 @@ def activation_replay_fn(acts: torch.Tensor, w_q: torch.Tensor | None,
         attn = (q.float() @ k.transpose(-1, -2).float()) / (head_dim ** 0.5)
         # causal mask: query at pos p attends only to cache positions <= p
         L = k.shape[2]
-        causal = torch.arange(L, device=attn.device)[None, :] <= pos[:, None].to(attn.device)
+        kpos = torch.arange(L, device=attn.device)[None, :]
+        qpos = pos[:, None].to(attn.device)
+        causal = kpos <= qpos
+        if sliding_window is not None and int(sliding_window) > 0:
+            causal = causal & ((qpos - kpos) < int(sliding_window))
         attn = attn.masked_fill(~causal[None, None], float("-inf"))
         return [attn.softmax(dim=-1)]
 
@@ -432,6 +441,18 @@ class KV2ActivationCapture:
         """
         self.close()
         acts_by_layer = self.activations()
+        # How sliding-window (SWA) layers contribute to importance:
+        #   exclude - (default) score only with full-attention layers; SWA
+        #             layers' short-range needs are served by the protected
+        #             tail, and under the logical decode mask they cannot
+        #             read old survivors anyway
+        #   causal  - unwindowed replay (pre-2026-12-07 behavior)
+        #   window  - replay reproduces the SWA mask exactly
+        # LFM3-1.7B needle (2 seeds x 2 ctx x 3 depths x 3 budgets):
+        # exclude 28/36 snapkv, 23/36 kv2; causal 26/36, 20/36; window
+        # 16/36, 16/36. Teacher-forced KL at 10% budget: exclude 1.64/1.70,
+        # causal 1.88/1.82, window 1.61/1.75 (scripts/bench_kv_fidelity.py).
+        swa_mode = os.environ.get("FORGE_KV_SWA_SCORE", "exclude").lower()
         replays = {}
         mismatches = []
         seq_len = 0
@@ -461,8 +482,15 @@ class KV2ActivationCapture:
                 acts, None, keys,
                 n_heads=attn.n_heads, head_dim=attn.head_dim,
                 q_proj_fn=self._q_projection(attn, input_device, input_dtype),
-                q_transform=self._q_transform(attn))
+                q_transform=self._q_transform(attn),
+                sliding_window=(getattr(attn, "sliding_window", None)
+                                if swa_mode == "window" else None))
+        sliding = sorted(i for i in replays
+                         if getattr(self._modules[i], "sliding_window", None))
+        full = [i for i in replays if i not in sliding]
         meta_out = {
+            "sliding_layers": sliding,
+            "score_layers": (full if swa_mode == "exclude" and full else None),
             "layers": sorted(replays),
             "attention_layers": sorted(self._modules),
             "seq_len": seq_len,
@@ -479,6 +507,7 @@ def compress_kv_shared(entries: list[tuple[int, torch.Tensor, torch.Tensor]],
                        replay_fns: dict[int, object] | None = None,
                        adaptive: bool = False,
                        query_window: int | None = None,
+                       score_layers=None,
                        cache_positions: torch.Tensor | None = None,
                        cached_scores: torch.Tensor | None = None,
                        return_scores: bool = False):
@@ -537,10 +566,12 @@ def compress_kv_shared(entries: list[tuple[int, torch.Tensor, torch.Tensor]],
         if replay_fns is not None and not complete_replay:
             logger.warning("KV2 activation replay coverage is partial; using "
                            "KeyDiff-only scoring for this compaction")
+        score_entries = [e for e in entries
+                         if score_layers is None or e[0] in score_layers] or entries
         if complete_replay and positions.numel() > 0:
             try:
                 recon_scores = []
-                for idx, _k, _v in entries:
+                for idx, _k, _v in score_entries:
                     attns = replay_fns[idx](positions)
                     recon_scores.append(aggregate_reconstruction(attns, L))
                 final_scores = (torch.stack(recon_scores).mean(dim=0)
@@ -556,7 +587,7 @@ def compress_kv_shared(entries: list[tuple[int, torch.Tensor, torch.Tensor]],
                     qtail = torch.arange(max(0, L - qwindow), L,
                                          device=device)
                     query_scores = []
-                    for idx, _k, _v in entries:
+                    for idx, _k, _v in score_entries:
                         attns = replay_fns[idx](qtail)
                         query_scores.append(aggregate_reconstruction(attns, L))
                     query_shared = (torch.stack(query_scores).mean(dim=0)
@@ -797,6 +828,7 @@ class KVSquaredKVCache:
                 replay_fns=replay_fns,
                 adaptive=self.adaptive,
                 query_window=self.query_window,
+                score_layers=self._activation_replay_meta.get("score_layers"),
                 cache_positions=cache_positions,
                 cached_scores=self._prefill_importance,
                 return_scores=True,

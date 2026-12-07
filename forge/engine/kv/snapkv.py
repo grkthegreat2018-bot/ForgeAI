@@ -227,7 +227,10 @@ class SnapKVCache:
             qpos = torch.arange(max(0, replay_len - qwindow), replay_len,
                                 device=device)
             total = None
-            for idx, _k, _v in entries:
+            score = self._activation_replay_meta.get("score_layers")
+            score_entries = [e for e in entries
+                             if score is None or e[0] in score] or entries
+            for idx, _k, _v in score_entries:
                 out = replay_fns[idx](qpos)
                 attn = out[0] if isinstance(out, (list, tuple)) else out
                 if attn.shape[-1] != replay_len or attn.shape[-2] != qpos.numel():
@@ -240,7 +243,7 @@ class SnapKVCache:
                 if bool(valid.any()):
                     layer[valid] = full[positions[valid]]
                 total = layer if total is None else total + layer
-            return total / len(entries), True
+            return total / len(score_entries), True
 
         # Honest degradation when prefill attention replay is unavailable:
         # use the key-redundancy proxy rather than pretending zero-filled

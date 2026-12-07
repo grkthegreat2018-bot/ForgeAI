@@ -376,6 +376,9 @@ class GroupedQueryAttention(nn.Module):
         if self._attn_scale is not None:
             q = q * (self._attn_scale * self.head_dim ** 0.5)
 
+        # Logical stream position of every key slot after a functional
+        # cache concat (compacted caches are not position-contiguous).
+        kv_positions = None
         # Cache append + KV retrieval (same for both paths)
         if preallocated_cache is not None:
             if preallocated_cache.pos_t is not None and T == 1:
@@ -445,6 +448,7 @@ class GroupedQueryAttention(nn.Module):
             new_positions = torch.arange(
                 logical_past_len, logical_past_len + T, device=k.device)
             k._forge_positions = torch.cat([old_positions.to(k.device), new_positions])
+            kv_positions = k._forge_positions
 
         # A preallocated cache is the authoritative KV store.  Returning its
         # tensors again as functional presents would silently duplicate the
@@ -566,6 +570,17 @@ class GroupedQueryAttention(nn.Module):
                 # and wrapped rings (last-total_len positions).
                 k_pos = torch.arange(_past_len + T - total_len,
                                      _past_len + T, device=q.device)
+                if (kv_positions is not None
+                        and kv_positions.numel() == total_len
+                        and os.environ.get("FORGE_KV_SWA_LOGICAL_MASK",
+                                           "1") == "1"):
+                    # Compacted functional cache: measure the window in
+                    # original stream time. Physical slot distance shrinks
+                    # under eviction and would expose keys the uncompressed
+                    # model's window never sees, at RoPE distances the SWA
+                    # layer was never trained on.
+                    k_pos = kv_positions.to(q.device)
+                    q_pos = k_pos[-T:]
                 allow = (k_pos[None, :] <= q_pos[:, None]) & \
                         ((q_pos[:, None] - k_pos[None, :]) < self.sliding_window)
             if swa is None:

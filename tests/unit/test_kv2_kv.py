@@ -512,6 +512,98 @@ def test_compacted_cache_preserves_logical_rope_position_metadata():
     assert pos2.numel() == past3[2][0].shape[-2]
 
 
+def test_activation_replay_respects_sliding_window():
+    torch.manual_seed(16)
+    B, L, d, H, hd, W = 1, 12, 16, 2, 8, 3
+    acts = torch.randn(B, L, d)
+    w_q = torch.randn(H * hd, d) * 0.2
+    keys = torch.randn(B, H, L, hd)
+    pos = torch.tensor([2, 7, 11])
+    full = activation_replay_fn(acts, w_q, keys, n_heads=H, head_dim=hd)(pos)[0]
+    swa = activation_replay_fn(acts, w_q, keys, n_heads=H, head_dim=hd,
+                               sliding_window=W)(pos)[0]
+    kpos = torch.arange(L)
+    for row, p in enumerate(pos.tolist()):
+        outside = (kpos > p) | (p - kpos >= W)
+        assert torch.all(swa[:, :, row, outside] == 0)
+        # In-window weights are the windowed softmax: the full-causal
+        # weights renormalized over the window.
+        inside = ~outside
+        ref = full[:, :, row, inside]
+        ref = ref / ref.sum(dim=-1, keepdim=True)
+        assert torch.allclose(swa[:, :, row, inside], ref, atol=1e-6)
+    assert torch.allclose(swa.sum(dim=-1), torch.ones_like(swa.sum(dim=-1)))
+
+
+def test_capture_replay_uses_module_sliding_window(monkeypatch):
+    from forge.engine.kv.kv2_kv import KV2ActivationCapture
+
+    monkeypatch.setenv("FORGE_KV_SWA_SCORE", "window")
+    torch.manual_seed(17)
+    model = _tiny_capture_model()
+    attn_mod = model.blocks[2].attn
+    attn_mod.sliding_window = 4
+    capture = KV2ActivationCapture(model, store_device="cpu")
+    assert capture.start() is True
+    ids = torch.randint(0, 256, (1, 14))
+    with torch.no_grad():
+        out = model(ids, use_cache=True)
+    capture.close()
+    replays, meta = capture.build_replays(out[2])
+    assert meta["mismatches"] == []
+    assert meta["sliding_layers"] == [2]
+    attn = replays[2](torch.tensor([3, 13]))[0]
+    kpos = torch.arange(14)
+    for row, p in enumerate([3, 13]):
+        outside = (kpos > p) | (p - kpos >= 4)
+        assert torch.all(attn[:, :, row, outside] == 0)
+
+
+def test_compress_shared_score_layers_skip_excluded_replays():
+    torch.manual_seed(20)
+    L = 24
+    entries = [(0, torch.randn(1, 1, L, 4), torch.randn(1, 1, L, 4)),
+               (1, torch.randn(1, 1, L, 4), torch.randn(1, 1, L, 4))]
+
+    def good(positions):
+        return [torch.full((1, 1, positions.numel(), L), 1.0 / L)]
+
+    def must_not_run(positions):
+        raise AssertionError("excluded SWA layer was replayed")
+
+    out, keep, used = compress_kv_shared(
+        entries, compression_ratio=0.5, keep_tail=2,
+        replay_fns={0: good, 1: must_not_run}, score_layers=[0])
+    assert used is True
+    # Excluded layers are still compacted with the shared survivors.
+    assert out[1][1].shape[-2] == keep.numel() == out[0][1].shape[-2]
+
+
+def test_sliding_window_mask_uses_logical_positions_after_compaction():
+    torch.manual_seed(18)
+    model = _tiny_capture_model()
+    attn_mod = model.blocks[2].attn
+    attn_mod.sliding_window = 4
+    n_kv, hd, d = attn_mod.n_kv_heads, attn_mod.head_dim, attn_mod.d_model
+    # Compacted cache: survivors from original positions 0, 1, 10, 18, 19
+    # of a 20-token stream. Query time 20 with W=4 sees only 18, 19 (+self).
+    k_all = torch.randn(1, n_kv, 5, hd)
+    v_all = torch.randn(1, n_kv, 5, hd)
+    k_all._forge_logical_len = 20
+    k_all._forge_positions = torch.tensor([0, 1, 10, 18, 19])
+    k_in = k_all[:, :, 3:].clone()
+    v_in = v_all[:, :, 3:].clone()
+    k_in._forge_logical_len = 20
+    k_in._forge_positions = torch.tensor([18, 19])
+    x = torch.randn(1, 1, d)
+    with torch.no_grad():
+        out_all = attn_mod(x, past_key_value=(k_all, v_all), use_cache=True)[0]
+        out_in = attn_mod(x, past_key_value=(k_in, v_in), use_cache=True)[0]
+    # Out-of-window survivors must be invisible to the SWA layer exactly
+    # as they are in the uncompressed model.
+    assert torch.allclose(out_all, out_in, atol=1e-5)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(),
                     reason="fused QK-norm+RoPE path is CUDA-only")
 def test_fused_rope_qknorm_decode_keeps_functional_past(monkeypatch):

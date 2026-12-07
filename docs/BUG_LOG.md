@@ -1105,3 +1105,18 @@ kernel site.
 - Root cause: `_maybe_compact_past_kv` re-stamped `_forge_logical_len` from the pre-concatenation value carried on the input tensor, so every decode-time compaction rewound stream time by one token. The benchmark separately treated `_forge_prefill_kv` (prefix-cache boundary snapshot) as the final cache.
 - Fix: derive logical length from `max(_forge_positions)+1`; benchmark spies the engine compaction path for final survivors. Span prior alpha default raised to 1.0 after measurement.
 - Evidence: regression in `test_kv2_kv.py::test_compacted_cache_preserves_logical_rope_position_metadata`; focused KV suites 47/47; ctx1024 needle grid SnapKV 6/9, KV2 5/9 (was 5/9, 3/9).
+
+## 2026-12-07 — Fused QK-norm+RoPE decode dropped the functional past KV
+
+- Symptom: with `FORGE_FUSED_ROPE_QKNORM=1`, functional-cache decode diverged from the full forward (max logit error ~1.6 on a tiny model); prefill alone matched to 5e-7.
+- Root cause: the cache-append branch in `GroupedQueryAttention.forward` was `elif past_key_value is not None and not _use_fused:` — on the fused path the past K/V were never concatenated, so decode attended only to the current token.
+- Fix: the fused path shares the functional concat branch (and its `_forge_logical_len`/`_forge_positions` metadata). Commit 7ca8030.
+- Regression: `tests/unit/test_kv2_kv.py::test_fused_rope_qknorm_decode_keeps_functional_past` (CUDA-only; pins TF32 off because engine construction elsewhere in the suite enables it globally).
+
+## 2026-12-07 — Compressed KV ignored sliding-window semantics (LFM3 SWA layers)
+
+- Symptom: LFM3-1.7B (6 full + 5 SWA attention layers, W=256) compressed decode diverged from the uncompressed model on natural text; a decode step changed logits by up to 11 depending only on the SWA mask.
+- Root causes: (1) the decode SWA mask measured physical slot distance, so compacted survivors far outside the logical window stayed visible at RoPE distances the SWA layers never trained on; (2) activation replay scored SWA layers with causal-only masks, i.e. with attention the real forward never computed.
+- Fix: logical-position SWA mask from `_forge_positions`; importance scored by full-attention layers only (`FORGE_KV_SWA_SCORE=exclude`), with `window`/`causal` kept as ablations.
+- Evidence (2 seeds x 2 ctx x 3 depths x 3 budgets): needle snapkv 26->28/36, kvsquared 20->23/36; faithful windowed replay alone dropped both to 16/36. Teacher-forced KL @10% budget: snapkv 2.13->1.64, kvsquared 2.11->1.70 nats.
+- Regressions: `test_kv2_kv.py::test_activation_replay_respects_sliding_window`, `::test_capture_replay_uses_module_sliding_window`, `::test_compress_shared_score_layers_skip_excluded_replays`, `::test_sliding_window_mask_uses_logical_positions_after_compaction`.
