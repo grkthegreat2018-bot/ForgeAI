@@ -2204,11 +2204,12 @@ D:\windsurf\ForgeAI\venv\Scripts\python.exe D:\windsurf\ForgeAI\scripts\bench_lo
   `_forge_positions` on later compactions; generated tokens fall back to
   KeyDiff rather than stale replay. Copy-retrieval eviction uses a
   contiguous-span prior by default (`FORGE_KV_SPAN_RADIUS=1`,
-  `FORGE_KV_SPAN_ALPHA=0.35`; set radius 0 to disable). KV² additionally
+  `FORGE_KV_SPAN_ALPHA=1.0`; set radius 0 to disable). KV² additionally
   blends broad reconstruction with terminal-query attention by default
   (`FORGE_KV2_QUERY_TAIL=1`, weight `FORGE_KV2_QUERY_TAIL_WEIGHT=0.65`).
-  ctx1024 needle grid improved to snapkv 5/9 and kvsquared 3/9 hits
-  (5% budget: snapkv 3/3; 10% budget: kvsquared 3/3); 2% remains 0/3.
+  ctx1024 needle grid improved to snapkv 6/9 and kvsquared 5/9 hits
+  (5% budget: snapkv 3/3, kvsquared 2/3; 10% budget: both 3/3);
+  2% remains 0/3.
   Wider query windows were measured and rejected: `--query-window 32`
   diluted terminal-question evidence and reduced hits. Needle harness:
   `scripts/bench_kv_needle.py` (JSONL `.devin/kv_needle_results.jsonl`).

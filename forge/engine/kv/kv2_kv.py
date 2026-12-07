@@ -203,7 +203,7 @@ def env_span_boost(scores: torch.Tensor) -> torch.Tensor:
     """Apply the opt-in contiguous-span prior from environment settings."""
     try:
         radius = int(os.environ.get("FORGE_KV_SPAN_RADIUS", "1"))
-        alpha = float(os.environ.get("FORGE_KV_SPAN_ALPHA", "0.35"))
+        alpha = float(os.environ.get("FORGE_KV_SPAN_ALPHA", "1.0"))
     except ValueError:
         return scores
     return span_boost_scores(scores, radius=radius, alpha=alpha)
