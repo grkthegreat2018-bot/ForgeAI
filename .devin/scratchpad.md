@@ -4708,3 +4708,8 @@ Next high-value steps:
 - RESULT (895bc2a): FORGE_KV_SWA_SCORE=exclude + logical SWA mask is the new default. Needle: snapkv 28/36, kv2 23/36 (causal 26/20, window 16/16). Ablation showed the logical mask alone never changes needle hits (46/72 continuations change after the code) but cuts 10%-budget KL by ~0.25-0.3; windowed replay alone caused the whole needle drop.
 - Fidelity (ctx1024, 4 docs, n=64; KL nats snapkv5/snapkv10/kv2_5/kv2_10): causal+phys 2.66/2.13/2.81/2.11; causal+logical 2.67/1.88/2.73/1.82; window+logical 3.22/1.61/2.76/1.75; exclude+logical 2.70/1.64/2.75/1.70.
 - Next: head-aggregation (max over heads) for low budgets; larger fidelity sample (8 docs, n=128) before claiming small deltas.
+
+## 2026-12-07 head-agg / proxy-qmap experiment (tags agg1_E0..E3, defaults_v3)
+- needle snapkv/kv2: E0 mean+raw 28/23 (reproduces swa_exclude), E1 max+raw 29/25, E2 mean+qmap 28/23, E3 max+qmap 29/25 (defaults now = E3; defaults_v3 rerun 29/25).
+- fidelity KL snap5/snap10/kv2_5/kv2_10 (8 snapshot docs in .devin/fid_docs, n=128): E0 2.63/1.83/2.68/1.82; E1 2.62/1.82/2.63/1.78; E2 2.48/1.57/2.44/1.55; E3 2.36/1.56/2.37/1.56.
+- 2% budget still fails at ctx1024 (0/6 both); snapkv ctx2048 2% 5/6. 20-token budget with 5-token tail is likely near the capacity floor for a 17-token needle + question.

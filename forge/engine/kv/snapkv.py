@@ -211,17 +211,14 @@ class SnapKVCache:
             positions = torch.arange(seq_len, device=device)
         else:
             positions = positions.to(device)
-        from forge.engine.kv.kv2_kv import keydiff_scores
+        from forge.engine.kv.kv2_kv import (
+            head_aggregate, keydiff_scores, merge_exact_scores)
         proxies = [keydiff_scores(k).float().mean(dim=(0, 1))
                    for _idx, k, _v in entries]
         fallback = torch.stack(proxies).mean(dim=0)
         if self._prefill_importance is not None:
             full = self._prefill_importance.to(device=device, dtype=torch.float32)
-            valid = positions < full.numel()
-            scores = fallback.clone()
-            if bool(valid.any()):
-                scores[valid] = full[positions[valid]]
-            return scores, True
+            return merge_exact_scores(full, positions, fallback), True
         if replay_fns and replay_len > 0:
             qwindow = max(self.obs_window, int(self.query_window or 0))
             qpos = torch.arange(max(0, replay_len - qwindow), replay_len,
@@ -237,11 +234,8 @@ class SnapKVCache:
                     raise ValueError(
                         f"SnapKV replay shape {tuple(attn.shape)} does not match "
                         f"({qpos.numel()}, {replay_len})")
-                full = attn.float().sum(dim=(0, 1, 2))
-                valid = positions < replay_len
-                layer = fallback.clone()
-                if bool(valid.any()):
-                    layer[valid] = full[positions[valid]]
+                layer = merge_exact_scores(head_aggregate(attn), positions,
+                                           fallback)
                 total = layer if total is None else total + layer
             return total / len(score_entries), True
 

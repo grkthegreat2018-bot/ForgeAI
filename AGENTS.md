@@ -2212,9 +2212,15 @@ D:\windsurf\ForgeAI\venv\Scripts\python.exe D:\windsurf\ForgeAI\scripts\bench_lo
   time via `_forge_positions` (`FORGE_KV_SWA_LOGICAL_MASK=1`, default), and
   importance is scored with full-attention layers only
   (`FORGE_KV_SWA_SCORE=exclude`, default; `causal`/`window` kept for
-  ablation). Needle grid (seeds 23+31, ctx 1024+2048, depths .1/.5/.9,
-  budgets 2/5/10%): snapkv 28/36, kvsquared 23/36 (standard 36/36); the
-  2% budget remains the weak cell. Teacher-forced fidelity harness
+  ablation). Replay importance keeps each key's strongest head
+  (`FORGE_KV_HEAD_AGG=max`, default; `mean` = old behavior), and slots
+  outside the prefill (generated tokens) get their KeyDiff proxy
+  quantile-mapped onto the exact-score scale (`FORGE_KV_PROXY_QMAP=1`) -
+  raw mixing compared incommensurable units. Needle grid (seeds 23+31,
+  ctx 1024+2048, depths .1/.5/.9, budgets 2/5/10%): snapkv 29/36,
+  kvsquared 25/36 (standard 36/36); the 2% budget remains the weak cell.
+  Teacher-forced KL (8 docs, 128 tokens): snapkv 2.36/1.56, kvsquared
+  2.37/1.56 nats at 5%/10% (was 2.63/1.83, 2.68/1.82). Teacher-forced fidelity harness
   `scripts/bench_kv_fidelity.py` (KL / top-1 vs standard, JSONL
   `.devin/kv_fidelity_results.jsonl`) complements the needle bench —
   windowed SWA replay won on 10% fidelity but lost 10-12 needle hits.

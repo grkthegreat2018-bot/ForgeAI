@@ -17,6 +17,8 @@ from forge.engine.kv.kv2_kv import (
     entropy_adaptive_ratios,
     eviction_keep_mask,
     keydiff_scores,
+    head_aggregate,
+    merge_exact_scores,
     select_positions,
     span_boost_scores,
 )
@@ -30,6 +32,34 @@ def test_span_boost_lifts_immediate_neighbors_without_reordering_output():
     assert boosted[3] > scores[3]
     assert boosted[0] == scores[0] + 0.5 * scores[:2].max()
     assert torch.all(boosted >= scores)
+
+
+def test_head_aggregate_max_keeps_retrieval_head_signal(monkeypatch):
+    # Head 0 retrieves distant key 2; heads 1-3 attend locally to key 7.
+    attn = torch.zeros(1, 4, 3, 8)
+    attn[:, 0, :, 2] = 1.0
+    attn[:, 1:, :, 7] = 1.0
+    monkeypatch.setenv("FORGE_KV_HEAD_AGG", "max")
+    mx = head_aggregate(attn)
+    assert mx[2] == mx[7] == 3.0
+    monkeypatch.setenv("FORGE_KV_HEAD_AGG", "mean")
+    mean = head_aggregate(attn)
+    assert mean[2] < mean[7]
+    assert torch.allclose(mean.sum(), torch.tensor(3.0))
+
+
+def test_merge_exact_scores_quantile_maps_proxy_slots(monkeypatch):
+    exact = torch.tensor([10.0, 20.0, 30.0, 40.0])
+    positions = torch.tensor([0, 1, 2, 3, 4, 5])      # 4, 5 are generated
+    proxy = torch.tensor([0.1, 0.2, 0.3, 0.4, 0.45, 0.05])
+    monkeypatch.setenv("FORGE_KV_PROXY_QMAP", "0")
+    raw = merge_exact_scores(exact, positions, proxy)
+    assert raw[4] == proxy[4] and raw[5] == proxy[5]  # incommensurable units
+    monkeypatch.setenv("FORGE_KV_PROXY_QMAP", "1")
+    out = merge_exact_scores(exact, positions, proxy)
+    assert torch.equal(out[:4], exact)
+    # Highest proxy rank -> top of the exact scale; lowest -> bottom.
+    assert out[4] == exact.max() and out[5] == exact.min()
 
 
 def test_keydiff_distinctive_keys_score_higher():

@@ -148,13 +148,55 @@ def entropy_adaptive_ratios(scores: torch.Tensor, chunk_size: int,
     return alloc / torch.tensor([c.numel() for c in chunks], dtype=torch.float32)
 
 
+def head_aggregate(attn: torch.Tensor) -> torch.Tensor:
+    """Per-key importance [L] from one layer's replay attention [B, H, S, L]:
+    sum over queries, then reduce heads, then mean over batch.
+
+    ``FORGE_KV_HEAD_AGG=max`` (default) keeps each key's strongest head -
+    retrieval heads concentrate on a few distant tokens and are diluted by
+    local heads under ``mean`` (a shared-survivor analogue of HeadKV /
+    Ada-KV head-level budgets). LFM3 needle 29/25 vs 28/23 (snapkv/kv2),
+    teacher-forced KL lower at 5% and 10% budgets."""
+    per_head = attn.float().sum(dim=2)                      # [B, H, L]
+    if os.environ.get("FORGE_KV_HEAD_AGG", "max").lower() == "mean":
+        return per_head.mean(dim=1).mean(dim=0)
+    return per_head.amax(dim=1).mean(dim=0)
+
+
+def merge_exact_scores(exact: torch.Tensor, positions: torch.Tensor,
+                       proxy: torch.Tensor) -> torch.Tensor:
+    """Exact prefill importance gathered by original stream position;
+    slots outside the prefill (generated tokens) keep the ``proxy``.
+
+    KeyDiff proxy values and attention mass are incommensurable units, so
+    with ``FORGE_KV_PROXY_QMAP=1`` (default) each proxy-scored slot is
+    mapped to the exact-score quantile of its proxy rank among the
+    exact-scored slots. Raw mixing let the unit ratio, not evidence, decide
+    whether generated tokens or prefill survivors were evicted first;
+    quantile mapping cut teacher-forced KL by ~0.15-0.3 nats (8 docs,
+    128 generated tokens, 5%/10% budgets)."""
+    valid = positions < exact.numel()
+    scores = proxy.clone()
+    if bool(valid.any()):
+        scores[valid] = exact[positions[valid]]
+    inval = ~valid
+    if (os.environ.get("FORGE_KV_PROXY_QMAP", "1") == "1"
+            and bool(inval.any()) and int(valid.sum()) >= 2):
+        ref, _ = proxy[valid].sort()
+        q = (torch.searchsorted(ref, proxy[inval].contiguous()).float()
+             / float(ref.numel())).clamp(0.0, 1.0)
+        scores[inval] = torch.quantile(scores[valid], q)
+    return scores
+
+
 def aggregate_reconstruction(attns: list[torch.Tensor],
                              cache_len: int) -> torch.Tensor:
-    """Final importance from replay attention: mean over layers+heads,
-    sum over reconstruction queries. attns: per-layer [B, H, S, cache_len]."""
+    """Final importance from replay attention: mean over layers of
+    ``head_aggregate`` (sum over reconstruction queries, heads reduced).
+    attns: per-layer [B, H, S, cache_len]."""
     out = torch.zeros(cache_len, dtype=torch.float32, device=attns[0].device)
     for a in attns:
-        out += a.float().mean(dim=(0, 1)).sum(dim=0)
+        out += head_aggregate(a)
     return out / len(attns)
 
 
@@ -555,10 +597,7 @@ def compress_kv_shared(entries: list[tuple[int, torch.Tensor, torch.Tensor]],
         # after prefill (generated tokens) use the KeyDiff proxy; the
         # protected tail, not stale exact evidence, retains recent tokens.
         full = cached_scores.to(device=device, dtype=torch.float32)
-        valid = cache_pos < full.numel()
-        final_scores = proxy_shared.clone()
-        if bool(valid.any()):
-            final_scores[valid] = full[cache_pos[valid]]
+        final_scores = merge_exact_scores(full, cache_pos, proxy_shared)
         used_replay = True
     else:
         complete_replay = (replay_fns is not None

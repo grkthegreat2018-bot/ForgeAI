@@ -1133,3 +1133,11 @@ kernel site.
 - Symptom: `tests/unit/test_flux.py::test_cuda_forward_deterministic` failed in 4 of 5 isolated runs (both compile_dev settings).
 - Root cause: `predictmixin.py` added host-computed sparse lifts with `row.index_add_` / `ft.index_add_`; the host index arrays contain duplicates, so CUDA float atomics summed them in arrival order. Located by instrumenting `Tensor.index_add_` for duplicate-index CUDA float calls (30 per forward at one site).
 - Fix (6d5ded4): `_host_group_add` pre-sums duplicates with `np.bincount` (float64, fixed order) and writes each index once. 6/6 determinism trials pass; test_flux*.py 248/248.
+
+## 2026-12-07 — Compressed-KV scoring mixed incommensurable units for generated tokens
+
+- Symptom: on long generations, survivor ranking between prefill tokens (exact attention-mass scores) and generated tokens (KeyDiff proxy scores) depended on the arbitrary ratio of the two units, not on evidence.
+- Root cause: `compress_kv_shared` and `SnapKVCache._shared_importance` wrote exact prefill scores into a KeyDiff-filled vector and ranked the mixture directly.
+- Fix: `merge_exact_scores()` quantile-maps proxy-scored slots onto the exact-score distribution (`FORGE_KV_PROXY_QMAP=1`, default). Same change set adds head-max replay aggregation (`FORGE_KV_HEAD_AGG=max`).
+- Evidence (8 docs x 128 teacher-forced tokens): KL at 5%/10% budget snapkv 2.63/1.83 -> 2.36/1.56, kvsquared 2.68/1.82 -> 2.37/1.56 nats; needle snapkv 28->29/36, kvsquared 23->25/36 (needle deltas within noise).
+- Regressions: `test_kv2_kv.py::test_merge_exact_scores_quantile_maps_proxy_slots`, `::test_head_aggregate_max_keeps_retrieval_head_signal`.
