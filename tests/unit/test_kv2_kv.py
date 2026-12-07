@@ -501,6 +501,15 @@ def test_compacted_cache_preserves_logical_rope_position_metadata():
     assert pos1.numel() == past2[2][0].shape[-2]
     assert int(pos1[-1]) == 20
 
+    # Compaction happens after the one-token concatenation in decode. The
+    # compacted tensor must retain stream time 21, not rewind to the
+    # pre-concatenation logical length 20.
+    past3 = eng._maybe_compact_past_kv(past2)
+    assert getattr(past3[2][0], "_forge_logical_len", None) == 21
+    pos2 = getattr(past3[2][0], "_forge_positions", None)
+    assert torch.is_tensor(pos2)
+    assert pos2.numel() == past3[2][0].shape[-2]
+
 
 def test_engine_chunked_prefill_wires_activation_replay_into_kvsquared():
     from unittest.mock import MagicMock

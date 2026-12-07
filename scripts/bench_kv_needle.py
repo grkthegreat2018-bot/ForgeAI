@@ -126,6 +126,21 @@ def run_case(eng, ids: torch.Tensor, passkey: str, max_new_tokens: int,
                 first_keep.append(keep.detach().cpu().clone())
             return out
         cache.compact_past_kv = spy_compact
+    final_seen_positions = []
+    orig_engine_compact = eng._maybe_compact_past_kv
+
+    def spy_engine_compact(past_kv, **kw):
+        out = orig_engine_compact(past_kv, **kw)
+        for entry in out or []:
+            if (isinstance(entry, tuple) and len(entry) == 2
+                    and torch.is_tensor(entry[0])):
+                pos = getattr(entry[0], "_forge_positions", None)
+                if torch.is_tensor(pos):
+                    final_seen_positions.clear()
+                    final_seen_positions.append(pos.detach().cpu().clone())
+                break
+        return out
+
     torch.cuda.synchronize() if eng.device.type == "cuda" else None
     if eng.device.type == "cuda":
         torch.cuda.reset_peak_memory_stats()
@@ -136,7 +151,7 @@ def run_case(eng, ids: torch.Tensor, passkey: str, max_new_tokens: int,
             0.0, 1.0,
             top_k=1, repetition_penalty=1.0,
             tokenizer=eng.tokenizer,
-            kv_compact=eng._maybe_compact_past_kv,
+            kv_compact=spy_engine_compact,
             prefill_capture_begin=eng._kv2_activation_capture_begin,
             prefill_capture_finish=eng._kv2_activation_capture_finish,
         )
@@ -166,14 +181,10 @@ def run_case(eng, ids: torch.Tensor, passkey: str, max_new_tokens: int,
         passkey_token_count = max(0, passkey_range[1] - passkey_range[0])
         passkey_hit_positions = int(((keep >= passkey_range[0])
                                      & (keep < passkey_range[1])).sum().item())
-    final_positions = None
-    for entry in prefill_kv or []:
-        if (isinstance(entry, tuple) and len(entry) == 2
-                and torch.is_tensor(entry[0])):
-            final_positions = getattr(entry[0], "_forge_positions", None)
-            if final_positions is not None:
-                final_positions = final_positions.detach().cpu()
-                break
+    # `_forge_prefill_kv` is intentionally a prompt-boundary snapshot for
+    # prefix caching, not the final decode cache. Use the last post-decode
+    # compaction output captured through the engine-compaction spy instead.
+    final_positions = final_seen_positions[-1] if final_seen_positions else None
     final_needle_survivors = 0
     final_passkey_survivors = 0
     if final_positions is not None:

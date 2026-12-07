@@ -1341,12 +1341,20 @@ class _GenerationMixin:
                 for i, e in enumerate(past_kv):
                     if (isinstance(e, tuple) and len(e) == 2
                             and torch.is_tensor(e[0]) and e[0].dim() >= 3):
-                        logical_lens[i] = int(getattr(
-                            e[0], "_forge_logical_len", e[0].shape[-2]))
                         pos = getattr(e[0], "_forge_positions", None)
                         if not (torch.is_tensor(pos) and pos.numel() == e[0].shape[-2]):
                             pos = torch.arange(e[0].shape[-2], device=e[0].device)
                         logical_positions[i] = pos
+                        # The input to compaction may already include a
+                        # newly concatenated decode token. Derive stream
+                        # time from the newest survivor position rather
+                        # than the pre-concatenation cache length; using
+                        # the latter rewinds RoPE by one step on every
+                        # post-prefill compaction.
+                        logical_lens[i] = (int(pos.max().item()) + 1
+                                           if pos.numel() else
+                                           int(getattr(e[0], "_forge_logical_len",
+                                                       e[0].shape[-2])))
             compacted = compact(past_kv)
             keep = getattr(cache, "last_keep_positions", None)
             # Physical eviction must not rewind RoPE time. Re-stamp each
