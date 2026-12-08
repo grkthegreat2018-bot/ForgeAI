@@ -68,6 +68,10 @@ from .test_time_scaling import (
 # decode steps so EMA-style statistics stay fresh.
 _KV_COMPACT_EVERY = 32
 
+# Default copy-pointer prefetch run for FORGE_KV_POINTER (see kv2_kv
+# pointer_prefetch_scores). Sweep-tunable — keep one source of truth.
+_KV_POINTER_DEFAULT_RUN = 32
+
 
 class _GenerationMixin:
 
@@ -1148,6 +1152,7 @@ class _GenerationMixin:
         host RAM bounded on the 32GB box.
         """
         self._kv2_drop_lookahead()
+        self._kv_pointer_sync()
         cache = getattr(self, "kv_cache", None)
         if cache is None or not hasattr(cache, "set_activation_replays"):
             return None
@@ -1204,6 +1209,64 @@ class _GenerationMixin:
         self._kv2_lookahead = None
         if pending is not None:
             pending["capture"].close()
+
+    def _kv_pointer_settings(self) -> tuple[int, float]:
+        """``FORGE_KV_POINTER`` copy-pointer prefetch run and threshold.
+
+        Default run ``_KV_POINTER_DEFAULT_RUN`` (32 after the 2026-12-08
+        sweep: F16 18/36 -> F32 23/36 on the 32-char passkey needle, F64
+        identical because the run caps at kept//3); 0 disables. Returns
+        ``(max_run, threshold)``.
+        """
+        try:
+            run = int(os.environ.get("FORGE_KV_POINTER",
+                                     str(_KV_POINTER_DEFAULT_RUN)))
+        except ValueError:
+            run = 0
+        try:
+            thr = float(os.environ.get("FORGE_KV_POINTER_THR", "0.05"))
+        except ValueError:
+            thr = 0.05
+        return run, thr
+
+    def _kv_pointer_sync(self):
+        """Install or tear down the copy-pointer DecodeQueryTap.
+
+        Runs at the top of every prefill capture begin — before any early
+        return — so switching to a cache without ``set_query_tap`` (or
+        disabling the feature) tears the tap down on the next request.
+        The engine owns the tap; caches only read it during compaction.
+        """
+        run, thr = self._kv_pointer_settings()
+        cache = getattr(self, "kv_cache", None)
+        tap = getattr(self, "_kv_query_tap", None)
+        capable = cache is not None and hasattr(cache, "set_query_tap")
+        if cache is None or not capable or run <= 0 or self.model is None:
+            if tap is not None:
+                tap.close()
+                self._kv_query_tap = None
+            if capable:
+                cache.set_query_tap(None)
+            return
+        try:
+            if tap is None or tap.model is not self.model:
+                if tap is not None:
+                    tap.close()
+                from forge.engine.kv.kv2_kv import DecodeQueryTap
+                tap = DecodeQueryTap(self.model)
+                self._kv_query_tap = tap
+            tap.clear()
+            cache.set_query_tap(tap, max_run=run, threshold=thr)
+        except Exception as e:
+            self._log(f"KV pointer prefetch disabled: {e}", level="warn")
+            tap = getattr(self, "_kv_query_tap", None)
+            if tap is not None:
+                tap.close()
+                self._kv_query_tap = None
+            try:
+                cache.set_query_tap(None)
+            except Exception:
+                pass
 
     def _kv2_activation_capture_finish(self, capture, past_kv):
         """Build and install reconstruction callbacks after prefill.
@@ -1378,6 +1441,9 @@ class _GenerationMixin:
         compact = getattr(cache, "compact_past_kv", None)
         if compact is None or past_kv is None:
             return past_kv
+        tap = getattr(self, "_kv_query_tap", None)
+        if tap is not None:
+            tap.step_boundary()
         try:
             pending = getattr(self, "_kv2_lookahead", None)
             if pending is not None:

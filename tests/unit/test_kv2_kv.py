@@ -594,6 +594,7 @@ def test_lookahead_defers_first_compaction_to_decode_queries(monkeypatch, strate
     from forge.model_loader import unpack_output_with_kv
 
     monkeypatch.setenv("FORGE_KV_LOOKAHEAD", "3")
+    monkeypatch.setenv("FORGE_KV_POINTER", "0")   # capture lifecycle, not the tap
     torch.manual_seed(18)
     model = _tiny_capture_model()
     tok = MagicMock()
@@ -636,6 +637,7 @@ def test_lookahead_capture_is_bounded_and_dropped_on_next_request(monkeypatch):
     from forge.engine.kv_backend import build_kv_cache
 
     monkeypatch.setenv("FORGE_KV_LOOKAHEAD", "2")
+    monkeypatch.setenv("FORGE_KV_POINTER", "0")   # capture lifecycle, not the tap
     torch.manual_seed(19)
     model = _tiny_capture_model()
     tok = MagicMock()
@@ -708,6 +710,7 @@ def test_lookahead_released_when_generation_ends_inside_window(monkeypatch):
             return "x"
 
     monkeypatch.setenv("FORGE_KV_LOOKAHEAD", "16")
+    monkeypatch.setenv("FORGE_KV_POINTER", "0")   # capture lifecycle, not the tap
     torch.manual_seed(21)
     model = _tiny_capture_model()
     eng = ForgeEngine(model, Tok(), device="cpu")
@@ -937,3 +940,193 @@ def test_engine_chunked_prefill_wires_activation_replay_into_kvsquared(monkeypat
     assert past[2][0].shape[-2] <= 8
     assert cache.stage2_compactions == 1
     assert cache.info()["stage2_reconstruction"] is False
+
+
+def test_pointer_prefetch_scores_forces_logical_successor_run():
+    from forge.engine.kv.kv2_kv import pointer_prefetch_scores
+
+    torch.manual_seed(30)
+    L = 64
+    scores = torch.rand(L) * 0.1
+    scores_orig = scores.clone()
+    # Logical position 25 was evicted in a previous compaction: the cache
+    # has a gap, and prefetch offsets must skip it rather than read
+    # physical adjacency.
+    positions = torch.cat([torch.arange(0, 25), torch.arange(26, 65)])
+    assert positions.numel() == L
+    attention = torch.full((L,), 1e-3)
+    attention[20] = 0.6                     # copy pointer at position 20
+    out, p = pointer_prefetch_scores(scores, positions, attention,
+                                     kept=30, recent=8, max_run=16)
+    assert p == 20
+    # run = min(16, 30 // 3) = 10 -> logical positions 20..29, minus the
+    # missing 25, boosted above every unboosted score, strictly
+    # decreasing in logical offset.
+    run_positions = [20, 21, 22, 23, 24, 26, 27, 28, 29]
+    slot_of = {int(positions[i]): i for i in range(L)}
+    run_slots = {slot_of[q] for q in run_positions}
+    for q in run_positions:
+        assert float(out[slot_of[q]]) > float(scores_orig.max())
+    order = sorted(run_positions, key=lambda q: -float(out[slot_of[q]]))
+    assert order == run_positions
+    others = [i for i in range(L) if i not in run_slots]
+    assert float(out[others].max()) <= float(scores_orig.max())
+    # the input tensor is never modified in place
+    assert torch.equal(scores, scores_orig)
+
+
+def test_pointer_prefetch_scores_noop_cases():
+    from forge.engine.kv.kv2_kv import pointer_prefetch_scores
+
+    torch.manual_seed(31)
+    L = 32
+    scores = torch.rand(L) * 0.1
+    positions = torch.arange(L)
+
+    # attention None -> unchanged
+    out, p = pointer_prefetch_scores(scores, positions, None,
+                                     kept=20, recent=4)
+    assert p is None and torch.equal(out, scores)
+
+    # peak below threshold -> unchanged
+    att = torch.full((L,), 0.01)
+    out, p = pointer_prefetch_scores(scores, positions, att,
+                                     kept=20, recent=4)
+    assert p is None and torch.equal(out, scores)
+
+    # peak inside the attention sinks (< 4) is not retrieval evidence
+    att = torch.full((L,), 1e-3)
+    att[2] = 0.9
+    out, p = pointer_prefetch_scores(scores, positions, att,
+                                     kept=20, recent=4)
+    assert p is None and torch.equal(out, scores)
+
+    # peak inside the protected recent tail (positions >= newest - recent)
+    att = torch.full((L,), 1e-3)
+    att[29] = 0.9
+    out, p = pointer_prefetch_scores(scores, positions, att,
+                                     kept=20, recent=4)
+    assert p is None and torch.equal(out, scores)
+
+    # max_run 0 disables
+    att = torch.full((L,), 1e-3)
+    att[10] = 0.9
+    out, p = pointer_prefetch_scores(scores, positions, att,
+                                     kept=20, recent=4, max_run=0)
+    assert p is None and torch.equal(out, scores)
+
+
+def test_decode_query_tap_matches_exact_replay():
+    from forge.engine.kv.kv2_kv import DecodeQueryTap, KV2ActivationCapture
+
+    torch.manual_seed(32)
+    model = _tiny_capture_model()
+    attn_mod = model.blocks[2].attn  # the one attention layer in forgelm_tiny
+    with torch.no_grad():
+        attn_mod.q_norm.weight.mul_(1.37)
+    attn_mod._qk_norm_identity = False
+    ids = torch.randint(0, 256, (1, 19))
+
+    # Reference: exact activation replay of the final query position over
+    # a full 19-token forward.
+    capture = KV2ActivationCapture(model, store_device="cpu")
+    assert capture.start() is True
+    with torch.no_grad():
+        out = model(ids, use_cache=True)
+    capture.close()
+    replays, meta = capture.build_replays(out[2])
+    assert meta["mismatches"] == []
+    ref = replays[2](torch.tensor([18]))[0].amax(dim=(0, 1, 2))
+
+    # Tap: prefill 18 tokens, decode the 19th; the hook must capture the
+    # decode-step layer input and regenerate the same attention.
+    tap = DecodeQueryTap(model)
+    assert tap.active
+    with torch.no_grad():
+        past = model(ids[:, :18], use_cache=True)[2]
+        past2 = model(ids[:, 18:19], past_key_values=past, use_cache=True)[2]
+    tap.step_boundary()
+    entries = [(2, past2[2][0], past2[2][1])]
+    got = tap.newest_attention(entries, torch.arange(19))
+    assert got is not None
+    assert torch.allclose(got, ref, atol=1e-5)
+
+    # A multi-token forward invalidates the layer entry immediately.
+    with torch.no_grad():
+        model(ids[:, :5], use_cache=True)
+    assert 2 not in tap._last
+
+    # Fresh capture survives one boundary (still fresh) but not two:
+    # a hook-less forward must not leave a stale query behind.
+    with torch.no_grad():
+        model(ids[:, 18:19], past_key_values=past, use_cache=True)
+    assert 2 in tap._last
+    tap.step_boundary()
+    assert 2 in tap._last
+    tap.step_boundary()
+    assert 2 not in tap._last
+
+    tap.close()
+    assert not tap.active
+    assert not attn_mod._forward_hooks
+
+
+@pytest.mark.parametrize("strategy", ["snapkv", "kvsquared"])
+def test_pointer_tap_lifecycle_and_prefill_importance_unboosted(monkeypatch, strategy):
+    from unittest.mock import MagicMock
+
+    from forge.engine.forge_engine import ForgeEngine
+    from forge.engine.kv_backend import build_kv_cache
+    from forge.model_loader import unpack_output_with_kv
+
+    def run_engine(pointer):
+        monkeypatch.setenv("FORGE_KV_LOOKAHEAD", "3")
+        monkeypatch.setenv("FORGE_KV_POINTER", str(pointer))
+        torch.manual_seed(33)
+        model = _tiny_capture_model()
+        tok = MagicMock()
+        tok.eos_token_id = 0
+        eng = ForgeEngine(model, tok, device="cpu")
+        if strategy == "snapkv":
+            cache = build_kv_cache("snapkv", budget=6, observation_window=2)
+        else:
+            cache = build_kv_cache("kvsquared", budget=8, obs_window=2)
+        cache.init(n_heads=4, head_dim=32, n_kv_heads=2, max_seq_len=128,
+                   device="cpu", dtype=torch.float32)
+        eng.kv_cache = cache
+        ids = torch.randint(0, 256, (1, 20))
+        logits, past = eng._prefill(ids)
+        for _step in range(4):
+            nxt = logits[:, -1].argmax(-1, keepdim=True)
+            with torch.inference_mode():
+                logits, past = unpack_output_with_kv(
+                    model(nxt, past_key_values=past, use_cache=True))
+            past = eng._maybe_compact_past_kv(past)
+        return eng, cache
+
+    eng_on, cache_on = run_engine(16)
+    tap = getattr(eng_on, "_kv_query_tap", None)
+    assert tap is not None and tap.active
+    attn_mod = eng_on.model.blocks[2].attn
+    # the lookahead capture closed at the first compaction; exactly the
+    # tap's one hook remains on the single attention layer
+    assert len(attn_mod._forward_hooks) == 1
+    assert cache_on.pointer_run == 16
+    assert cache_on._prefill_importance is not None
+
+    # Identical run with the prefetch disabled: the exact prefill
+    # importance must be bit-identical — the boost is selection-only and
+    # is never cached as static evidence.
+    eng_off, cache_off = run_engine(0)
+    assert getattr(eng_off, "_kv_query_tap", None) is None
+    assert not eng_off.model.blocks[2].attn._forward_hooks
+    assert cache_off._prefill_importance is not None
+    assert torch.equal(cache_off._prefill_importance,
+                       cache_on._prefill_importance)
+
+    # Disabling the feature tears the tap down on the next request.
+    monkeypatch.setenv("FORGE_KV_POINTER", "0")
+    monkeypatch.setenv("FORGE_KV2_ACT_CAPTURE", "off")  # isolate tap teardown
+    eng_on._kv2_activation_capture_begin(20)
+    assert getattr(eng_on, "_kv_query_tap", None) is None
+    assert not attn_mod._forward_hooks

@@ -16,7 +16,11 @@ Usage:
     cache = SnapKVCache(observation_window=128, budget=512)
 """
 
+import logging
+
 import torch
+
+logger = logging.getLogger(__name__)
 
 
 def _is_kv_entry(entry) -> bool:
@@ -64,6 +68,11 @@ class SnapKVCache:
         self._activation_replay_len = 0
         self._activation_replay_meta = {}
         self._prefill_importance = None
+        self._query_tap = None
+        self.pointer_run = 0
+        self.pointer_threshold = 0.05
+        self.pointer_prefetches = 0
+        self.last_pointer = None
 
     def init(self, n_heads: int, head_dim: int, n_kv_heads: int,
              max_seq_len: int, device: str, dtype: torch.dtype):
@@ -97,6 +106,19 @@ class SnapKVCache:
         self._activation_replays = {}
         self._activation_replay_len = 0
         self._activation_replay_meta = {}
+
+    def set_query_tap(self, tap, max_run=0, threshold=0.05):
+        """Install/disable the copy-pointer decode-query tap.
+
+        The engine owns the tap lifecycle; the cache only reads it during
+        compaction. ``None`` disables prefetching entirely.
+        """
+        self._query_tap = tap
+        if tap is None:
+            self.pointer_run = 0
+        else:
+            self.pointer_run = max(0, int(max_run))
+            self.pointer_threshold = float(threshold)
 
     def bf16_or_dtype(self):
         """Return bf16 if using bf16 dtype (saves 2x VRAM for attention scores),
@@ -294,6 +316,23 @@ class SnapKVCache:
 
             from forge.engine.kv.kv2_kv import env_span_boost
             scores = env_span_boost(scores, positions)
+            if self._query_tap is not None and self.pointer_run > 0:
+                try:
+                    from forge.engine.kv.kv2_kv import pointer_prefetch_scores
+                    if torch.is_tensor(positions) and positions.numel() == seq_len:
+                        pos_in = positions
+                    else:
+                        pos_in = torch.arange(seq_len, device=entries[0][1].device)
+                    att = self._query_tap.newest_attention(entries, pos_in)
+                    scores, p = pointer_prefetch_scores(
+                        scores, positions, att, kept=self.max_capacity,
+                        recent=self.obs_window, max_run=self.pointer_run,
+                        threshold=self.pointer_threshold)
+                    if p is not None:
+                        self.pointer_prefetches += 1
+                        self.last_pointer = p
+                except Exception as e:
+                    logger.warning("KV pointer prefetch failed; continuing without it: %s", e)
 
             tail = min(self.obs_window, seq_len)
             cand_end = seq_len - tail
@@ -336,6 +375,8 @@ class SnapKVCache:
         self.stage2_compactions = 0
         self.last_keep_positions = None
         self._prefill_importance = None
+        self.pointer_prefetches = 0
+        self.last_pointer = None
         self.clear_activation_replays()
 
     def info(self) -> dict:
@@ -353,4 +394,6 @@ class SnapKVCache:
             "stage2_compactions": self.stage2_compactions,
             "activation_replay_pending": bool(self._activation_replays),
             "activation_replay_layers": sorted(self._activation_replays),
+            "pointer_run": self.pointer_run,
+            "pointer_prefetches": self.pointer_prefetches,
         }

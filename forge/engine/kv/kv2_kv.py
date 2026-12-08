@@ -305,6 +305,157 @@ def env_span_boost(scores: torch.Tensor,
                              decay=decay, sinks=sinks)
 
 
+
+
+def pointer_prefetch_scores(scores, positions, attention, *, kept, recent,
+                            max_run=16, threshold=0.05, sinks=4, cap_div=3):
+    """Copy-pointer prefetch: protect the unread successors of the copy source.
+
+    Novel variation (directive C) of the KVFetch observation
+    (arXiv:2610.08811): during copying, induction heads make the newest
+    decode query attend to the source token to emit next, stepping forward
+    one source position per generated token. Static/observation scores
+    never scored the not-yet-read successors, so compaction evicted them
+    mid-copy ("sequential forgetting"). KVFetch recalls evicted tokens
+    from a cold tier; this is the zero-memory hot-tier variant — the
+    forward run ``p..p+run-1`` of the newest query's strongest non-local
+    attended position ``p`` is forced into the keep set BEFORE eviction,
+    at zero memory cost.
+
+    Measured (.devin/pointer_patch.py probe, LFM3 needle, lookahead 16):
+    16-char passkey snapkv 27/36, kvsquared 25/36 -> 36/36 both; 32-char
+    passkey F16 18/36 -> F32 23/36 for both strategies (F64 identical — the
+    run is capped at kept//3). 8-doc teacher-forced KL at 2/5/10% budgets,
+    F32 vs off: snapkv 3.61/2.35/1.60 vs 3.70/2.38/1.63, kvsquared
+    3.77/2.32/1.59 vs 3.76/2.41/1.62 nats.
+
+    ``attention`` is the [L] head/batch/layer-max attention probability of
+    the newest decode query over the cache slots (None disables). Returns
+    ``(scores, None)`` unchanged when there is no confident non-local peak;
+    otherwise ``(boosted, p)`` with run positions scored above the current
+    maximum, earlier run positions ranking highest. Offsets are LOGICAL —
+    compacted caches have position gaps, and gaps are simply skipped.
+    """
+    if attention is None or int(max_run) <= 0:
+        return scores, None
+    if attention.numel() != scores.numel():
+        return scores, None
+    if torch.is_tensor(positions) and positions.numel() == scores.numel():
+        pos = positions.to(scores.device).long()
+    else:
+        pos = torch.arange(scores.numel(), device=scores.device)
+    newest = int(pos.max())
+    ok = (pos >= int(sinks)) & (pos < newest - int(recent))
+    if not bool(ok.any()):
+        return scores, None
+    att = attention.to(scores.device).float().masked_fill(~ok, -1.0)
+    v, i = att.max(0)
+    if float(v) < float(threshold):
+        return scores, None
+    p = int(pos[i])
+    run = min(int(max_run), max(1, int(kept) // int(cap_div)))
+    out = scores.clone()
+    offs = pos - p
+    sel = (offs >= 0) & (offs < run)
+    top = float(out.max().abs()) + 1e-6
+    out[sel] = top * (1 + 1e-3 * (run - offs[sel]))
+    return out, p
+
+
+class DecodeQueryTap:
+    """Live copy-pointer source: newest decode-query input per layer.
+
+    One forward hook per full-attention layer (SWA layers cannot read
+    distant survivors under the logical decode mask, so they are not copy
+    evidence). Only single-token decode inputs are kept; prefill/chunked/
+    verify forwards invalidate the entry, CUDA-graph capture is never
+    referenced (graph-pool memory must not be held), and ``step_boundary``
+    drops entries a hook-less (graph-replayed) forward left stale.
+    """
+
+    def __init__(self, model):
+        self.model = model
+        self._modules = {i: a for i, a in iter_kv2_attention_modules(model)
+                         if not getattr(a, "sliding_window", None)}
+        self._last: dict[int, torch.Tensor] = {}
+        self._fresh: set[int] = set()
+        self._handles = []
+        for layer_idx, attn in self._modules.items():
+            self._handles.append(
+                attn.register_forward_hook(self._make_hook(layer_idx)))
+
+    def _make_hook(self, layer_idx: int):
+        def hook(_module, inputs, _output):
+            x = inputs[0] if inputs else None
+            if not torch.is_tensor(x) or x.dim() != 3:
+                return
+            if x.shape[1] != 1:
+                # prefill / chunked prefill / verify: not a decode query
+                self._last.pop(layer_idx, None)
+                self._fresh.discard(layer_idx)
+                return
+            if x.is_cuda and torch.cuda.is_current_stream_capturing():
+                return
+            self._last[layer_idx] = x.detach().clone()
+            self._fresh.add(layer_idx)
+        return hook
+
+    def step_boundary(self):
+        """Drop queries a hook-less forward left stale; reset freshness."""
+        for layer_idx in list(self._last):
+            if layer_idx not in self._fresh:
+                del self._last[layer_idx]
+        self._fresh.clear()
+
+    def clear(self):
+        self._last.clear()
+        self._fresh.clear()
+
+    def close(self):
+        for h in self._handles:
+            h.remove()
+        self._handles = []
+        self.clear()
+
+    @property
+    def active(self) -> bool:
+        return bool(self._handles)
+
+    def newest_attention(self, entries, positions):
+        """[L] max attention of the newest decode query over cache slots.
+
+        Regenerates the query exactly (projection -> qk-norm -> RoPE ->
+        attention scale) at the newest logical stream position, then reduces
+        softmax probability over batch, heads and layers (elementwise max
+        across full-attention layers). Returns None when no layer has a
+        fresh decode query.
+        """
+        if not entries:
+            return None
+        L = entries[0][1].shape[-2]
+        if torch.is_tensor(positions) and positions.numel() == L:
+            newest = int(positions.max())
+        else:
+            newest = L - 1
+        best = None
+        for idx, k, _v in entries:
+            if idx not in self._modules or idx not in self._last:
+                continue
+            attn = self._modules[idx]
+            x = self._last[idx]
+            q = KV2ActivationCapture._q_projection(attn, x.device, x.dtype)(x)
+            q = q.view(q.shape[0], 1, attn.n_heads, attn.head_dim).transpose(1, 2)
+            qpos = torch.tensor([newest], device=x.device)
+            q = KV2ActivationCapture._q_transform(attn)(q, qpos)
+            kk = k.float()
+            if kk.shape[1] != attn.n_heads:
+                kk = kk.repeat_interleave(attn.n_heads // kk.shape[1], dim=1)
+            a = ((q.float() @ kk.transpose(-1, -2))
+                 / attn.head_dim ** 0.5).softmax(-1)      # [B, H, 1, L]
+            m = a.amax(dim=(0, 1, 2))
+            best = m if best is None else torch.maximum(best, m)
+        return best
+
 def activation_replay_fn(acts: torch.Tensor, w_q: torch.Tensor | None,
                          keys: torch.Tensor, n_heads: int,
                          head_dim: int, rope_fn=None,
@@ -625,7 +776,8 @@ def compress_kv_shared(entries: list[tuple[int, torch.Tensor, torch.Tensor]],
                        score_layers=None,
                        cache_positions: torch.Tensor | None = None,
                        cached_scores: torch.Tensor | None = None,
-                       return_scores: bool = False):
+                       return_scores: bool = False,
+                       selection_boost=None):
     """KV² compression with one survivor set shared across attention layers.
 
     ``entries`` is a list of ``(layer_index, keys, values)`` whose K/V tensors
@@ -719,6 +871,11 @@ def compress_kv_shared(entries: list[tuple[int, torch.Tensor, torch.Tensor]],
     if final_scores is None:
         final_scores = proxy_shared
     selection_scores = env_span_boost(final_scores, cache_pos)
+    if selection_boost is not None:
+        try:
+            selection_scores = selection_boost(selection_scores, cache_pos)
+        except Exception as e:
+            logger.warning("KV pointer prefetch failed; continuing without it: %s", e)
 
     mask = eviction_keep_mask(selection_scores, compression_ratio, keep_tail)
     keep_pos = mask.nonzero(as_tuple=True)[0]
@@ -813,6 +970,11 @@ class KVSquaredKVCache:
         self._activation_replay_len = 0
         self._activation_replay_meta = {}
         self._prefill_importance = None
+        self._query_tap = None
+        self.pointer_run = 0
+        self.pointer_threshold = 0.05
+        self.pointer_prefetches = 0
+        self.last_pointer = None
 
     def init(self, n_heads: int, head_dim: int, n_kv_heads: int,
              max_seq_len: int, device: str, dtype: torch.dtype):
@@ -846,6 +1008,19 @@ class KVSquaredKVCache:
         self._activation_replays = {}
         self._activation_replay_len = 0
         self._activation_replay_meta = {}
+
+    def set_query_tap(self, tap, max_run=0, threshold=0.05):
+        """Install/disable the copy-pointer decode-query tap.
+
+        The engine owns the tap lifecycle; the cache only reads it during
+        compaction. ``None`` disables prefetching entirely.
+        """
+        self._query_tap = tap
+        if tap is None:
+            self.pointer_run = 0
+        else:
+            self.pointer_run = max(0, int(max_run))
+            self.pointer_threshold = float(threshold)
 
     @property
     def activation_replay_pending(self) -> bool:
@@ -934,6 +1109,18 @@ class KVSquaredKVCache:
             lookahead = int(self._activation_replay_meta.get("lookahead", 0) or 0)
             query_window = (max(self.obs_window, int(self.query_window or 0))
                             + lookahead if lookahead else self.query_window)
+            selection_boost = None
+            if self._query_tap is not None and self.pointer_run > 0:
+                def selection_boost(scores, positions, _entries=entries):
+                    att = self._query_tap.newest_attention(_entries, positions)
+                    boosted, p = pointer_prefetch_scores(
+                        scores, positions, att, kept=self.budget,
+                        recent=self.obs_window, max_run=self.pointer_run,
+                        threshold=self.pointer_threshold)
+                    if p is not None:
+                        self.pointer_prefetches += 1
+                        self.last_pointer = p
+                    return boosted
             compressed, keep, used_replay, final_scores = compress_kv_shared(
                 entries,
                 compression_ratio=ratio,
@@ -947,6 +1134,7 @@ class KVSquaredKVCache:
                 cache_positions=cache_positions,
                 cached_scores=self._prefill_importance,
                 return_scores=True,
+                selection_boost=selection_boost,
             )
             if (used_replay and self._prefill_importance is None
                     and final_scores is not None
@@ -987,6 +1175,8 @@ class KVSquaredKVCache:
         self.stage2_compactions = 0
         self.last_keep_positions = None
         self._prefill_importance = None
+        self.pointer_prefetches = 0
+        self.last_pointer = None
         self.clear_activation_replays()
 
     def info(self) -> dict:
@@ -1007,4 +1197,6 @@ class KVSquaredKVCache:
             "evictions": self.evictions,
             "current_size": self.seq_len,
             "seq_len": self.seq_len,
+            "pointer_run": self.pointer_run,
+            "pointer_prefetches": self.pointer_prefetches,
         }
