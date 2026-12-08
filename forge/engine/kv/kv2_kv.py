@@ -158,8 +158,22 @@ def head_aggregate(attn: torch.Tensor) -> torch.Tensor:
     Ada-KV head-level budgets). LFM3 needle 29/25 vs 28/23 (snapkv/kv2),
     teacher-forced KL lower at 5% and 10% budgets."""
     per_head = attn.float().sum(dim=2)                      # [B, H, L]
-    if os.environ.get("FORGE_KV_HEAD_AGG", "max").lower() == "mean":
+    mode = os.environ.get("FORGE_KV_HEAD_AGG", "max").lower()
+    if mode == "mean":
         return per_head.mean(dim=1).mean(dim=0)
+    if mode == "hnorm":
+        # Each head's strongest key scores 1: a retrieval head spreading
+        # mass over a multi-token entity competes with local heads that
+        # concentrate on one recent token.
+        per_head = per_head / per_head.amax(dim=-1, keepdim=True).clamp_min(1e-12)
+    elif mode == "rank":
+        # Reciprocal per-head rank (Ada-KV-style union of head top-k);
+        # attention mass only breaks ties.
+        order = per_head.argsort(dim=-1, descending=True)
+        ranks = torch.empty_like(order)
+        ranks.scatter_(-1, order, torch.arange(order.shape[-1], device=order.device)
+                       .expand_as(order).contiguous())
+        per_head = 1.0 / (ranks.float() + 1.0) + 1e-6 * per_head
     return per_head.amax(dim=1).mean(dim=0)
 
 

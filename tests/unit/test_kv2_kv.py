@@ -57,6 +57,23 @@ def test_span_boost_forward_prefetches_successors_not_sinks():
     assert boosted[8] == 2.0
 
 
+@pytest.mark.parametrize("mode", ["hnorm", "rank"])
+def test_head_aggregate_normalized_modes_lift_spread_retrieval(monkeypatch, mode):
+    # Head 0 spreads retrieval mass over a two-token entity (keys 2, 3);
+    # heads 1-3 concentrate on recent key 7. Under max the entity scores
+    # half of key 7; per-head normalization lets its top key tie key 7.
+    attn = torch.zeros(1, 4, 2, 8)
+    attn[:, 0, :, 2] = attn[:, 0, :, 3] = 0.5
+    attn[:, 1:, :, 7] = 1.0
+    monkeypatch.setenv("FORGE_KV_HEAD_AGG", "max")
+    plain = head_aggregate(attn)
+    assert plain[2] < plain[7]
+    monkeypatch.setenv("FORGE_KV_HEAD_AGG", mode)
+    norm = head_aggregate(attn)
+    assert torch.isclose(norm[2:4].max(), norm[7], rtol=1e-4)
+    assert norm[2:4].min() > norm[0]
+
+
 def test_head_aggregate_max_keeps_retrieval_head_signal(monkeypatch):
     # Head 0 retrieves distant key 2; heads 1-3 attend locally to key 7.
     attn = torch.zeros(1, 4, 3, 8)
