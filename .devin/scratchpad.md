@@ -4728,3 +4728,81 @@ Next high-value steps:
 - Needle pk8 (~13 tok; la1_*): exact hits P0 2/36 both, la4 11/13 (kv2/snap), la4+f4 13/15, f4 alone 6/5. pk16 (~20 tok; la2_pk16_*): la0 0/36, la4+f4 4/4, la8 8/8, la8+f4 7/9. pk32 (~33 tok; la3_pk32_*): 0/36 everywhere; raw prefix .19/.29 (la0) -> .41/.45 (la8) -> .65/.66 (la16) but post-window fraction .19/.29 -> .18/.24 -> .28/.30 (la8 slightly worse, la16 slightly better). 1024/5% is consistently worse post-window with lookahead (protected tail fills with redundant generated copies; consumed passkey prefix keeps high scores while unread suffix ranks low).
 - Fidelity (8 docs, n=128): from step 0 V0 snap 2.364/1.568, kv2 2.373/1.528 at 5/10% (logical span == E3 physical within noise). Scored from 16 (la2_fid16_*), paired vs la0: la16 kv2 -0.16/-0.13/0.00, snap -0.23/-0.14/-0.03 at 2/5/10% (5%: 7/8 and 6/8 doc wins); la8 kv2 -0.19/-0.05/+0.03, snap -0.14/-0.01/+0.00; +f4 adds noise-level gains at 2%, small losses at 5-10%.
 - Open idea (next round): rolling decode-time replay -- keep capturing decode inputs, score each compaction with the latest w decode queries over the CURRENT cache (logical-position causal mask) + forward prior -> tracks the copy pointer instead of static prefill/lookahead evidence. Expected to fix "consumed prefix kept, unread suffix evicted".
+
+
+## 2026-12-08 — Copy-pointer prefetch (decode-query pointer protection)
+
+Mechanism: at every compaction, the newest decode query's strongest non-local,
+non-sink attended position p (head/batch/layer-max over FULL-attention layers)
+is the copy pointer; logical positions p..p+run-1 are forced into the keep set,
+run = min(F, kept // 3). Probe: .devin/pointer_patch.py (+ probe_pointer.py,
+probe_pointer2.py, probe_pointer_fid.py). Related work found: KVFetch
+(arXiv:2610.08811) "sequential forgetting" + monotone read pointer + 4-bit cold
+tier recall (k=8 successors, trigger = >=2 advances in 8 steps). Ours = hot-tier
+protection before eviction, ungated (fires on ~100% of compactions at thr 0.05).
+
+Needle (LFM3-1.7B cc, 2 seeds x ctx 1024/2048 x depths .1/.5/.9 x 2/5/10%):
+- la8, 16-char passkey, snapkv: off 8/36 -> F4 9 -> F8 13 -> F16 30/36
+  (fair after-lookahead copy fraction 0.448 -> 0.920).
+- la16 (prod default), 16-char: snapkv 27 -> 36/36, kvsquared 25 -> 36/36.
+- la16, 32-char passkey: off 4/36 & 2/36; F8 4 & 2 (fair 0.56); F16 18/36 & >=13/27
+  (fair 0.855/0.861, prefix 0.93/0.92). Longer spans need longer runs -> F32/F64 sweep.
+- 1024/2% (kept 20, run capped at 6) remains the capacity floor for long spans.
+Rolling-replay negative result (roll1_*): re-scoring old survivors with fresh
+decode queries (max/add/ema variants) = 9/36 vs 8/36 off; identical prefix
+metrics -> the failure point is fixed at the first (post-lookahead) compaction.
+
+Fidelity (8 frozen docs .devin/fid_docs, n=128, la16, score_from 16), KL at 2/5/10%:
+- snapkv off 3.702/2.383/1.631; F8 3.613/2.322/1.602; F16 3.613/2.376/1.579
+- kv2    off 3.760/2.406/1.615; F8 3.766/2.362/1.588; F16 3.766/2.339/1.562
+  -> better in 10/12 cells; median pointer distance 37-92 tokens back.
+
+Follow-up R&D (next): KVFetch-style recall with a FULL-fidelity pinned-CPU cold
+tier (directive D): evicted prompt KV is ~22.5 KB/token on LFM3 (11 attn layers),
+2K ctx = ~46 MB host RAM -> recall pointer successors that the first compaction
+already evicted (fixes long spans + the 2% floor). Needs per-request lifecycle,
+budget-neutral swaps, sorted-position merge.
+
+
+## 2026-12-08 overnight session state (KV compression round)
+
+### Done and pushed
+- 0999694 copy-pointer prefetch productionized (DecodeQueryTap +
+  pointer_prefetch_scores in kv2_kv.py + snapkv mirror + engine wiring),
+  tests 95/95. 2d0950a bench rows record effective lookahead/pointer.
+  3208582 docs. wiki 2a29b01.
+- Production needle: 16-char passkey 81/81 EXACT across seeds 23/31/7/42
+  x ctx 1024/2048/4096 x budgets 2/5/10% BOTH strategies, pure production
+  path, FORGE_KV_POINTER default 32 (probes prodptr1/prodptr2). Fair
+  after-lookahead copy fraction 1.000 everywhere.
+- Production fidelity (prodfid1): KL 2/5/10% snapkv 3.26/2.05/1.49,
+  kv2 3.22/2.10/1.49 — every cell better than off (3.70/2.38/1.63).
+- Recall probe evidence (pre-production): needle 32-char 23/36 -> 34/36,
+  2% floor broken; fidelity improves every cell; events ~72/doc on
+  natural text. Default-on justified.
+
+### In flight
+- Background subagent c9b526aa: productionizing cold-tier recall in
+  snapkv + kv2 (spec: .devin/recall_patch.py semantics, FORGE_KV_COLD=1
+  default, FORGE_KV_COLD_MB=1024 cap, single-group-only, mock-tap tests).
+- Unit gate d: .devin/full_unit_2026-12-08d.log — GPU idle this time.
+  (Run c cascade-failed 243 tests from CUDA OOM: probes ran concurrently.
+  Rule catalogued in FAILURE_CATALOG — never overlap suite with GPU
+  benchmarks.)
+
+### After merge checklist
+1. Rerun .devin/probe_prodconf.py as prodrec1 (same script — production
+   recall default-on will exercise itself) — expect needle 36/36 kept and
+   fidelity equal-or-better.
+2. Confirm unit gate d result; rerun kv files post-merge.
+3. Commit recall: kv2_kv+snapkv+tests one commit.
+4. Docs batch: AGENTS.md A2 paragraph (recall envs + evidence),
+   scripts/README.md, wiki KV-Strategies + KV-Cache-and-Attention,
+   BUG_LOG follow-up entry, research digest.
+5. sync memory + push everything.
+
+### Open user decision (do NOT guess)
+- Default production model retarget away from ForgeLM_V2.safetensors in
+  forge/config.py, GUI server, training runners, self-play — user must
+  pick the default (granite/spark/lfm3). Qwen2.5-0.5B is only the
+  minimal-test model.

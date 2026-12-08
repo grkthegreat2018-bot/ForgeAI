@@ -303,3 +303,9 @@ SMART via SAT passthrough (CrystalDiskInfo / smartctl -d sat).
 (vs ~26 broken), converged ~0.9-1.2 band. Merged model generates clean
 fenced code; proposer bench 50% valid / 66.7% syntax with code in ALL
 12 outputs (sft1: 0%/75%, mostly fence-less). Verified end-to-end.
+
+## 2026-12-08 — Full unit suite cascades 200+ failures when run concurrently with GPU benchmarks
+
+- Symptom: `pytest tests/unit` run showed 243 failed + 16 errors across unrelated CPU test files (r37_mamba3, sift, r49_kda, ...), every failure `CUDA error: out of memory` inside `torch.manual_seed`/`torch.cuda` init; all files pass standalone.
+- Root cause: measurement artifact. `torch.manual_seed` initializes CUDA seeds when CUDA is available, and a minority of unit tests allocate CUDA tensors opportunistically. Two concurrent GPU benchmark probes (~4.3GB peak each, RTX 5070 12GB) plus the pytest process's own CUDA allocations exhausted VRAM; once the pytest CUDA context hit OOM it stayed poisoned, so every later CUDA-touching call failed — a cascade, not 243 real bugs.
+- Rule: never run the full unit suite concurrently with GPU benchmark/probe processes. Serialize: GPU probes first, then the suite (or vice versa). If concurrency is unavoidable, run the suite with `CUDA_VISIBLE_DEVICES=""` (reduces CUDA-path coverage — prefer serialization).

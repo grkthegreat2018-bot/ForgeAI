@@ -1394,3 +1394,17 @@ Findings:
   quantization are unnecessary at these lengths; probe
   `.devin/recall_patch.py` measures iso-budget recall on top of the hot
   pointer.
+
+
+## Follow-up measurement — 2026-12-08: cold-tier recall is a fidelity WIN, not a tax
+
+Probe `.devin/probe_recall_fid.py` (snapkv, 8 docs x 128 tokens, la16,
+score-from 16, full-fidelity pinned-CPU cold store, iso-budget recall):
+- 2% budget: KL 3.61283 -> 3.41479, top1 0.28349 -> 0.28906
+- 5% budget: KL 2.35413 -> 2.28556, top1 0.40515 -> 0.43191
+- 10% budget: KL 1.59931 -> 1.51339, top1 0.54576 -> 0.56920
+Recall fires on most decode steps of natural text (~72 events/doc —
+natural language is locally copy-like), recalling 1.8k-7.8k tokens per
+doc-set, and still improves every cell: the swapped-out low scorers are
+genuinely less useful than the recalled successors. Combined with the
+needle evidence (34/36, 2% floor broken) this supports default-on.
