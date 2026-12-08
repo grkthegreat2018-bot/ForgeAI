@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -81,8 +82,12 @@ def teacher_forced(eng, prompt: torch.Tensor, cont: torch.Tensor) -> torch.Tenso
     return torch.stack(outs)
 
 
-def compare(ref: torch.Tensor, got: torch.Tensor, cont: torch.Tensor) -> dict:
-    tgt = cont[0].to(ref.device)
+def compare(ref: torch.Tensor, got: torch.Tensor, cont: torch.Tensor,
+            score_from: int = 0) -> dict:
+    # score_from > 0 drops the first steps for every variant alike, so a
+    # FORGE_KV_LOOKAHEAD run's uncompressed first steps earn no free credit.
+    ref, got = ref[score_from:], got[score_from:]
+    tgt = cont[0, score_from:].to(ref.device)
     kl = (ref.exp() * (ref - got)).sum(-1)
     return {
         "kl": round(float(kl.mean()), 5),
@@ -103,6 +108,8 @@ def main() -> None:
     ap.add_argument("--strategies", default="snapkv,kvsquared")
     ap.add_argument("--docs", default=",".join(DEFAULT_DOCS))
     ap.add_argument("--tag", default="")
+    ap.add_argument("--score-from", type=int, default=0,
+                    help="exclude the first K teacher-forced steps from metrics")
     args = ap.parse_args()
 
     from forge.engine.forge_engine import ForgeEngine
@@ -134,14 +141,18 @@ def main() -> None:
             per_doc = []
             for d, p, c in windows:
                 t0 = time.perf_counter()
-                m = compare(refs[d], teacher_forced(eng, p, c), c)
+                m = compare(refs[d], teacher_forced(eng, p, c), c,
+                            args.score_from)
                 m.update(doc=d, elapsed_s=round(time.perf_counter() - t0, 3))
                 per_doc.append(m)
             agg = {k: round(sum(m[k] for m in per_doc) / len(per_doc), 5)
                    for k in ("kl", "top1_agree", "nll_ref", "nll")}
             rec = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "strategy": strategy,
                    "ctx": args.ctx, "n": args.n, "budget_frac": frac,
-                   "budget_tokens": total_budget, "tag": args.tag, **agg,
+                   "budget_tokens": total_budget, "tag": args.tag,
+                   "score_from": args.score_from,
+                   "lookahead": int(os.environ.get("FORGE_KV_LOOKAHEAD", "0") or 0),
+                   **agg,
                    "per_doc": per_doc}
             OUT.parent.mkdir(exist_ok=True)
             with OUT.open("a", encoding="utf-8") as f:

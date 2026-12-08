@@ -245,6 +245,10 @@ def main() -> None:
     ap.add_argument("--query-window", type=int, default=0,
                     help="attention-replay query width; 0 uses the protected tail")
     ap.add_argument("--seed", type=int, default=17)
+    ap.add_argument("--passkey-extra", type=int, default=0,
+                    help="append N seeded random chars (groups of 4) so most "
+                         "of the answer is generated after the first "
+                         "compaction (fair FORGE_KV_LOOKAHEAD comparisons)")
     ap.add_argument("--tag", default="",
                     help="free-form label stored on every JSONL record")
     ap.add_argument("--dry-run", action="store_true")
@@ -283,6 +287,13 @@ def main() -> None:
             tune_cache(eng, strategy, total_budget, args.query_window)
             for depth in depths:
                 passkey = f"KX{args.seed}{int(depth * 100)}{int(frac * 1000)}Z"
+                if args.passkey_extra > 0:
+                    import random
+                    rng = random.Random(f"{args.seed}:{depth}:{frac}")
+                    chars = "".join(rng.choice("ABCDEFGHJKMNPQRSTUVWXYZ23456789")
+                                    for _ in range(args.passkey_extra))
+                    passkey += "".join(f"-{chars[i:i + 4]}"
+                                       for i in range(0, len(chars), 4))
                 ids = build_needle_ids(eng.tokenizer, args.ctx, depth, passkey)
                 try:
                     needle_r, passkey_r = needle_span(
@@ -299,6 +310,8 @@ def main() -> None:
                     "budget_frac": frac,
                     "budget_tokens": total_budget,
                     "seed": args.seed,
+                    "passkey_extra": args.passkey_extra,
+                    "lookahead": int(os.environ.get("FORGE_KV_LOOKAHEAD", "0") or 0),
                     "tag": args.tag,
                     **r,
                 }
