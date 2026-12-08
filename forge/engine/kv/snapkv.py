@@ -220,7 +220,9 @@ class SnapKVCache:
             full = self._prefill_importance.to(device=device, dtype=torch.float32)
             return merge_exact_scores(full, positions, fallback), True
         if replay_fns and replay_len > 0:
-            qwindow = max(self.obs_window, int(self.query_window or 0))
+            # Lookahead decode queries extend, not replace, the window.
+            qwindow = (max(self.obs_window, int(self.query_window or 0))
+                       + int(self._activation_replay_meta.get("lookahead", 0) or 0))
             qpos = torch.arange(max(0, replay_len - qwindow), replay_len,
                                 device=device)
             total = None

@@ -1147,6 +1147,7 @@ class _GenerationMixin:
         default 2GB cap covers a 16K-token ForgeLM-scale prompt while keeping
         host RAM bounded on the 32GB box.
         """
+        self._kv2_drop_lookahead()
         cache = getattr(self, "kv_cache", None)
         if cache is None or not hasattr(cache, "set_activation_replays"):
             return None
@@ -1182,13 +1183,66 @@ class _GenerationMixin:
             self._log(f"KV2 activation capture disabled: {e}", level="warn")
         return None
 
+    def _kv2_lookahead_steps(self) -> int:
+        """``FORGE_KV_LOOKAHEAD``: decode steps the first compaction waits.
+
+        Default 16. LFM3 teacher-forced KL, scored from step 16 for every
+        variant (8 docs): 16 vs 0 cuts 2%/5% budgets by 0.16-0.23/0.13 nats
+        and is neutral at 10%; 20-token passkey needle 0/36 -> 8/36 at 8.
+        Disabled for the engine after a capture missed decode steps.
+        """
+        if getattr(self, "_kv2_lookahead_off", False):
+            return 0
+        try:
+            return max(0, int(os.environ.get("FORGE_KV_LOOKAHEAD", "16")))
+        except ValueError:
+            return 0
+
+    def _kv2_drop_lookahead(self):
+        """Release a lookahead capture a finished/aborted request left."""
+        pending = getattr(self, "_kv2_lookahead", None)
+        self._kv2_lookahead = None
+        if pending is not None:
+            pending["capture"].close()
+
     def _kv2_activation_capture_finish(self, capture, past_kv):
-        """Build and install reconstruction callbacks after prefill."""
-        if capture is None or past_kv is None:
+        """Build and install reconstruction callbacks after prefill.
+
+        With ``FORGE_KV_LOOKAHEAD=d`` (LAQ-style lookahead observation) the
+        hooks stay installed for ``d`` single-token decode forwards and the
+        first compaction waits for them: the scoring queries then include
+        the real queries of the first generated tokens. The observation
+        window only sees the prompt end; e.g. at a copy answer it attends
+        to the entity's first subtoken, while the next queries read its
+        successors. Peak memory is unchanged (the full prefill cache
+        already existed); it lives ``d`` steps longer.
+        """
+        if capture is None:
             return
+        if past_kv is None:
+            capture.close()
+            return
+        steps = self._kv2_lookahead_steps()
+        if steps > 0 and capture.extend_for_lookahead(steps):
+            self._kv2_lookahead = {"capture": capture, "remaining": steps,
+                                   "steps": steps}
+            return
+        self._kv2_install_replays(capture, past_kv)
+
+    def _kv2_install_replays(self, capture, past_kv, lookahead: int = 0):
         cache = getattr(self, "kv_cache", None)
         try:
             replays, meta = capture.build_replays(past_kv)
+            meta["lookahead"] = int(lookahead)
+            if lookahead and any("activation length" in str(m[1])
+                                 for m in meta.get("mismatches", [])):
+                # The hooks missed decode forwards (graph-replayed or
+                # multi-token steps). Self-heal: later requests replay at
+                # prefill again instead of degrading to KeyDiff each time.
+                self._kv2_lookahead_off = True
+                self._log("KV lookahead capture missed decode steps; "
+                          "FORGE_KV_LOOKAHEAD disabled for this engine",
+                          level="warn")
             if cache is not None and replays and hasattr(cache, "set_activation_replays"):
                 cache.set_activation_replays(
                     replays, meta.get("seq_len", 0), meta=meta)
@@ -1248,9 +1302,12 @@ class _GenerationMixin:
                 out = self.model(ids, use_cache=True, logits_last_only=True)
                 logits, past_kv = unpack_output_with_kv(out)
                 self.model._forge_prefill_kv = past_kv
-        finally:
+        except BaseException:
             if capture is not None:
                 capture.close()
+            raise
+        # finish() owns the hooks: it closes them, or keeps them for
+        # FORGE_KV_LOOKAHEAD decode steps.
         self._kv2_activation_capture_finish(capture, past_kv)
         # R60: the prompt just landed in the cache — compact once if
         # it already exceeds the strategy's budget (force bypasses
@@ -1322,6 +1379,19 @@ class _GenerationMixin:
         if compact is None or past_kv is None:
             return past_kv
         try:
+            pending = getattr(self, "_kv2_lookahead", None)
+            if pending is not None:
+                # Lookahead observation: the first compaction waits until
+                # the capture also holds the first decode queries.
+                if force:
+                    return past_kv
+                pending["remaining"] -= 1
+                if pending["remaining"] > 0:
+                    return past_kv
+                self._kv2_lookahead = None
+                self._kv2_install_replays(pending["capture"], past_kv,
+                                          lookahead=pending["steps"])
+                force = True
             if not force:
                 ctr = getattr(self, "_kv_compact_ctr", 0) + 1
                 self._kv_compact_ctr = ctr
@@ -1355,7 +1425,8 @@ class _GenerationMixin:
                                            if pos.numel() else
                                            int(getattr(e[0], "_forge_logical_len",
                                                        e[0].shape[-2])))
-            compacted = compact(past_kv)
+            with torch.no_grad():  # replay scoring must never record autograd
+                compacted = compact(past_kv)
             keep = getattr(cache, "last_keep_positions", None)
             # Physical eviction must not rewind RoPE time. Re-stamp each
             # surviving K tensor with the logical pre-compaction length;
@@ -2136,6 +2207,7 @@ class _GenerationMixin:
                 self.model._forge_last_kv = None
                 self.model._forge_last_logits = None
                 self.model._forge_prefill_kv = None
+            self._kv2_drop_lookahead()
             self._gen_lock.release()
 
     def _record_generation(self, n_gen: int):
@@ -2204,6 +2276,14 @@ class _GenerationMixin:
           3. Switching to CPU offload KV cache
           4. Giving up with a helpful error message
         """
+        try:
+            return self._generate_oom_ladder(generate_fn, *args, **kwargs)
+        finally:
+            # A request that ended inside the KV lookahead window must not
+            # leave capture hooks (and pinned prompt activations) behind.
+            self._kv2_drop_lookahead()
+
+    def _generate_oom_ladder(self, generate_fn, *args, **kwargs):
         if self.device.type != "cuda":
             return generate_fn(*args, **kwargs)
 
@@ -2336,9 +2416,10 @@ class _GenerationMixin:
                                      use_cache=True, logits_last_only=True)
                     logits, kv = unpack_output_with_kv(out)
                     offset = end
-        finally:
+        except BaseException:
             if capture is not None:
                 capture.close()
+            raise
         self._kv2_activation_capture_finish(capture, kv)
         # R60: compact once after the last chunk lands — long
         # chunked prompts can exceed the strategy budget mid-prefill.

@@ -99,7 +99,8 @@ def _tiny_capture_model():
     return model
 
 
-def test_engine_prefill_wires_activation_replay_into_snapkv():
+def test_engine_prefill_wires_activation_replay_into_snapkv(monkeypatch):
+    monkeypatch.setenv("FORGE_KV_LOOKAHEAD", "0")  # prefill-time replay
     from unittest.mock import MagicMock
 
     from forge.engine.forge_engine import ForgeEngine

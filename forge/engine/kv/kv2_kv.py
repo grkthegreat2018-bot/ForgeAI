@@ -420,6 +420,7 @@ class KV2ActivationCapture:
         self._parts: dict[int, list[torch.Tensor]] = {
             i: [] for i in self._modules}
         self._input_meta: dict[int, tuple[torch.device, torch.dtype]] = {}
+        self._extra_left: dict[int, int] | None = None
         self.skip_reason: str | None = None
         self.started = False
 
@@ -458,11 +459,29 @@ class KV2ActivationCapture:
                 self._make_hook(layer_idx)))
         return True
 
+    def extend_for_lookahead(self, steps: int) -> bool:
+        """Keep the hooks for ``steps`` more single-token decode forwards.
+
+        Returns False (caller should build replays now) when no hook is
+        live. Past the budget, or for multi-token inputs, the hooks ignore
+        calls, so an abandoned capture cannot grow without bound; a short
+        capture then fails ``build_replays``' length check (honest
+        KeyDiff fallback).
+        """
+        if not self._handles or int(steps) <= 0:
+            return False
+        self._extra_left = {i: int(steps) for i in self._modules}
+        return True
+
     def _make_hook(self, layer_idx: int):
         def hook(_module, inputs, _output):
             if not inputs or not torch.is_tensor(inputs[0]) or inputs[0].dim() != 3:
                 return
             x = inputs[0]
+            if self._extra_left is not None:
+                if x.shape[1] != 1 or self._extra_left.get(layer_idx, 0) <= 0:
+                    return
+                self._extra_left[layer_idx] -= 1
             self._input_meta.setdefault(layer_idx, (x.device, x.dtype))
             if self.store_device == "gpu":
                 stored = x.detach()
@@ -912,6 +931,9 @@ class KVSquaredKVCache:
                             for idx, _k, _v in entries)):
                 replay_fns = self._activation_replays
             cache_positions = getattr(entries[0][1], "_forge_positions", None)
+            lookahead = int(self._activation_replay_meta.get("lookahead", 0) or 0)
+            query_window = (max(self.obs_window, int(self.query_window or 0))
+                            + lookahead if lookahead else self.query_window)
             compressed, keep, used_replay, final_scores = compress_kv_shared(
                 entries,
                 compression_ratio=ratio,
@@ -920,7 +942,7 @@ class KVSquaredKVCache:
                 keep_tail=self.obs_window,
                 replay_fns=replay_fns,
                 adaptive=self.adaptive,
-                query_window=self.query_window,
+                query_window=query_window,
                 score_layers=self._activation_replay_meta.get("score_layers"),
                 cache_positions=cache_positions,
                 cached_scores=self._prefill_importance,

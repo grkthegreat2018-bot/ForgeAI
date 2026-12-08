@@ -482,7 +482,8 @@ def test_attention_activation_capture_builds_exact_replay():
     assert torch.allclose(got, ref, atol=1e-5)
 
 
-def test_engine_prefill_wires_activation_replay_into_kvsquared():
+def test_engine_prefill_wires_activation_replay_into_kvsquared(monkeypatch):
+    monkeypatch.setenv("FORGE_KV_LOOKAHEAD", "0")  # prefill-time replay
     from unittest.mock import MagicMock
 
     from forge.engine.forge_engine import ForgeEngine
@@ -505,7 +506,8 @@ def test_engine_prefill_wires_activation_replay_into_kvsquared():
     assert cache.info()["stage2_reconstruction"] is False  # one-shot capture consumed
 
 
-def test_engine_standard_decoding_prefill_uses_activation_replay():
+def test_engine_standard_decoding_prefill_uses_activation_replay(monkeypatch):
+    monkeypatch.setenv("FORGE_KV_LOOKAHEAD", "0")  # prefill-time replay
     from types import SimpleNamespace
     from unittest.mock import MagicMock
 
@@ -535,7 +537,8 @@ def test_engine_standard_decoding_prefill_uses_activation_replay():
     assert cache.stage2_compactions == 1
 
 
-def test_compacted_cache_preserves_logical_rope_position_metadata():
+def test_compacted_cache_preserves_logical_rope_position_metadata(monkeypatch):
+    monkeypatch.setenv("FORGE_KV_LOOKAHEAD", "0")  # prefill-time replay
     from unittest.mock import MagicMock
 
     from forge.engine.forge_engine import ForgeEngine
@@ -580,6 +583,143 @@ def test_compacted_cache_preserves_logical_rope_position_metadata():
     pos2 = getattr(past3[2][0], "_forge_positions", None)
     assert torch.is_tensor(pos2)
     assert pos2.numel() == past3[2][0].shape[-2]
+
+
+@pytest.mark.parametrize("strategy", ["kvsquared", "snapkv"])
+def test_lookahead_defers_first_compaction_to_decode_queries(monkeypatch, strategy):
+    from unittest.mock import MagicMock
+
+    from forge.engine.forge_engine import ForgeEngine
+    from forge.engine.kv_backend import build_kv_cache
+    from forge.model_loader import unpack_output_with_kv
+
+    monkeypatch.setenv("FORGE_KV_LOOKAHEAD", "3")
+    torch.manual_seed(18)
+    model = _tiny_capture_model()
+    tok = MagicMock()
+    tok.eos_token_id = 0
+    eng = ForgeEngine(model, tok, device="cpu")
+    if strategy == "snapkv":
+        cache = build_kv_cache("snapkv", budget=6, observation_window=2)
+    else:
+        cache = build_kv_cache("kvsquared", budget=8, obs_window=2)
+    cache.init(n_heads=4, head_dim=32, n_kv_heads=2, max_seq_len=128,
+               device="cpu", dtype=torch.float32)
+    eng.kv_cache = cache
+    attn_mod = model.blocks[2].attn
+
+    ids = torch.randint(0, 256, (1, 20))
+    logits, past = eng._prefill(ids)
+    assert past[2][0].shape[-2] == 20          # compaction deferred
+    assert cache.stage2_compactions == 0 and attn_mod._forward_hooks
+    for step in range(3):
+        nxt = logits[:, -1].argmax(-1, keepdim=True)
+        with torch.inference_mode():
+            logits, past = unpack_output_with_kv(
+                model(nxt, past_key_values=past, use_cache=True))
+        past = eng._maybe_compact_past_kv(past)
+        if step < 2:
+            assert past[2][0].shape[-2] == 21 + step
+    assert past[2][0].shape[-2] <= 8
+    assert cache.stage2_compactions == 1      # exact replay over 23 slots
+    assert cache._prefill_importance.numel() == 23
+    assert getattr(eng, "_kv2_lookahead", None) is None
+    assert not attn_mod._forward_hooks
+    pos = getattr(past[2][0], "_forge_positions")
+    assert int(pos.max()) == 22
+
+
+def test_lookahead_capture_is_bounded_and_dropped_on_next_request(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from forge.engine.forge_engine import ForgeEngine
+    from forge.engine.kv_backend import build_kv_cache
+
+    monkeypatch.setenv("FORGE_KV_LOOKAHEAD", "2")
+    torch.manual_seed(19)
+    model = _tiny_capture_model()
+    tok = MagicMock()
+    tok.eos_token_id = 0
+    eng = ForgeEngine(model, tok, device="cpu")
+    cache = build_kv_cache("kvsquared", budget=8, obs_window=2)
+    cache.init(n_heads=4, head_dim=32, n_kv_heads=2, max_seq_len=128,
+               device="cpu", dtype=torch.float32)
+    eng.kv_cache = cache
+    attn_mod = model.blocks[2].attn
+
+    eng._prefill(torch.randint(0, 256, (1, 20)))
+    capture = eng._kv2_lookahead["capture"]
+    with torch.inference_mode():          # a stray multi-token forward
+        model(torch.randint(0, 256, (1, 5)), use_cache=True)
+    assert sum(p.shape[1] for p in capture._parts[2]) == 20
+    eng._kv2_activation_capture_begin(4)  # next request (below threshold)
+    assert getattr(eng, "_kv2_lookahead", None) is None
+    assert not attn_mod._forward_hooks
+
+
+def test_lookahead_self_heals_when_decode_forwards_bypass_hooks(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from forge.engine.forge_engine import ForgeEngine
+    from forge.engine.kv_backend import build_kv_cache
+    from forge.model_loader import unpack_output_with_kv
+
+    monkeypatch.setenv("FORGE_KV_LOOKAHEAD", "2")
+    torch.manual_seed(20)
+    model = _tiny_capture_model()
+    tok = MagicMock()
+    tok.eos_token_id = 0
+    eng = ForgeEngine(model, tok, device="cpu")
+    cache = build_kv_cache("kvsquared", budget=8, obs_window=2)
+    cache.init(n_heads=4, head_dim=32, n_kv_heads=2, max_seq_len=128,
+               device="cpu", dtype=torch.float32)
+    eng.kv_cache = cache
+
+    logits, past = eng._prefill(torch.randint(0, 256, (1, 20)))
+    # Simulate graph-replayed decode: hooks never see the decode steps.
+    eng._kv2_lookahead["capture"].close()
+    for _ in range(2):
+        nxt = logits[:, -1].argmax(-1, keepdim=True)
+        with torch.inference_mode():
+            logits, past = unpack_output_with_kv(
+                model(nxt, past_key_values=past, use_cache=True))
+        past = eng._maybe_compact_past_kv(past)
+    assert past[2][0].shape[-2] <= 8            # still compacts (KeyDiff)
+    assert cache.stage2_compactions == 0
+    assert eng._kv2_lookahead_off is True
+    assert eng._kv2_lookahead_steps() == 0      # next request: prefill replay
+
+
+def test_lookahead_released_when_generation_ends_inside_window(monkeypatch):
+    from types import SimpleNamespace
+
+    from forge.engine.forge_engine import ForgeEngine
+    from forge.engine.kv_backend import build_kv_cache
+
+    class Tok:
+        eos_token_id = 0
+        bos_token_id = 0
+        pad_token_id = 0
+
+        def __call__(self, *args, **kwargs):
+            return SimpleNamespace(input_ids=torch.randint(1, 256, (1, 20)))
+
+        def decode(self, *args, **kwargs):
+            return "x"
+
+    monkeypatch.setenv("FORGE_KV_LOOKAHEAD", "16")
+    torch.manual_seed(21)
+    model = _tiny_capture_model()
+    eng = ForgeEngine(model, Tok(), device="cpu")
+    cache = build_kv_cache("kvsquared", budget=8, obs_window=2)
+    cache.init(n_heads=4, head_dim=32, n_kv_heads=2, max_seq_len=128,
+               device="cpu", dtype=torch.float32)
+    eng.kv_cache = cache
+
+    eng.generate("prompt", max_new_tokens=2, finish_sentence=False)
+    assert getattr(eng, "_kv2_lookahead", None) is None
+    assert not model.blocks[2].attn._forward_hooks
+    assert cache.evictions == 0                 # ended before the window
 
 
 def test_activation_replay_respects_sliding_window():
@@ -775,7 +915,8 @@ def test_fused_wrapper_delegates_sliding_window_layers(monkeypatch):
     assert torch.allclose(got.float(), ref.float(), atol=1e-4)
 
 
-def test_engine_chunked_prefill_wires_activation_replay_into_kvsquared():
+def test_engine_chunked_prefill_wires_activation_replay_into_kvsquared(monkeypatch):
+    monkeypatch.setenv("FORGE_KV_LOOKAHEAD", "0")  # prefill-time replay
     from unittest.mock import MagicMock
 
     from forge.engine.forge_engine import ForgeEngine
