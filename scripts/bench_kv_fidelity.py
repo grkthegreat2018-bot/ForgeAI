@@ -151,7 +151,8 @@ def main() -> None:
                    "ctx": args.ctx, "n": args.n, "budget_frac": frac,
                    "budget_tokens": total_budget, "tag": args.tag,
                    "score_from": args.score_from,
-                   "lookahead": int(os.environ.get("FORGE_KV_LOOKAHEAD", "0") or 0),
+                   "lookahead": eng._kv2_lookahead_steps(),
+                   "pointer": eng._kv_pointer_settings()[0],
                    **agg,
                    "per_doc": per_doc}
             OUT.parent.mkdir(exist_ok=True)

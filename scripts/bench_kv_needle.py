@@ -311,7 +311,8 @@ def main() -> None:
                     "budget_tokens": total_budget,
                     "seed": args.seed,
                     "passkey_extra": args.passkey_extra,
-                    "lookahead": int(os.environ.get("FORGE_KV_LOOKAHEAD", "0") or 0),
+                    "lookahead": eng._kv2_lookahead_steps(),
+                    "pointer": eng._kv_pointer_settings()[0],
                     "tag": args.tag,
                     **r,
                 }
