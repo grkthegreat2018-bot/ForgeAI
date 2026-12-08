@@ -11,6 +11,7 @@
 | Env/test facts, machine-readable | `.devin/config.json` |
 | Working notes / shelved ideas | `.devin/scratchpad.md` |
 | Bug + failure history | `docs/BUG_LOG.md` · `docs/FAILURE_CATALOG.md` |
+| Active models (granite/spark/lfm3/qwen0.5) | AGENTS.md § Active Models |
 
 **File placement:** production code → `forge/<pkg>/` · drivers/benches →
 `scripts/` (prefix conventions in `scripts/README.md`) · tests →
@@ -32,6 +33,7 @@ unless the user explicitly overrides them for a specific task.
   `forgelm_v14_rsi` (V14: ~2.5B RSI-loop coder, conv/mamba3/GLA + MoE-FFN +
   CopySpan/Verifier heads — non-lossless new topology, all divergences
   documented in dropped_keys; see docs/design/V14_RSI_DESIGN.md).
+  The `forgelm_v2` Jamba-3B base itself is **archived** (2026-12-08) — new work targets the active models (see **Active Models**).
 - **Port-first, train-second**: when introducing a new architecture key or
   attention variant, write the lossless checkpoint-conversion path
   (`XxxKey` class, identity/zero-init warm start, bit-exact load test)
@@ -116,7 +118,8 @@ unless the user explicitly overrides them for a specific task.
 ### F. Math Thinking + Script Testing — Find The True Optimum
 - **Every optimization claim must be backed by a number from a script**,
   not a paper citation. Papers report numbers on different hardware/models;
-  our numbers come from RTX 5070 + ForgeLM V2 (Jamba-3B).
+  our numbers come from RTX 5070 + the active models (granite / spark /
+  lfm3; Qwen2.5-0.5B for minimal tests — see **Active Models**).
 - **Write the smallest possible test script first** (see Novel Discovery
   Protocol step 1 in `docs/CHANGELOG.md`). A 20-line script that runs in 5 seconds > a 200-line
   design doc.
@@ -1452,7 +1455,36 @@ Production code: `forge/` (was `research/`, migrated commit f1a7542)
   (weights — ForgeLM_V2.safetensors etc.). New code goes in `forge/`;
   these are stable leftovers, not dead code.
 
-## Current Architecture: ForgeLM V2 Jamba-3B (SOLE BASE)
+## Active Models (2026-12-08)
+
+ForgeLM V2 Jamba-3B is **archived** — do not use it for new benchmarks,
+tests, or training runs. Active models:
+
+| Model | Config preset | Checkpoint | Role |
+|---|---|---|---|
+| granite | `parable_granite41_3b` | `research/checkpoints/parable_granite41_3b` | 3B pure-attention; self-play solver candidate |
+| spark | `spark_x26_1p7b` | `research/checkpoints/spark_x26_1p7b` (+ `_fq` packed) | 1.7B SWA/full hybrid; SFT/RSI lineage |
+| lfm3 | `lfm3_1p7b` | `research/checkpoints/lfm3_1p7b_cc` (+ `_fq` packed) | 1.7B conv/SWA/full tri-hybrid; KV benchmarks |
+| qwen0.5 | `qwen25_05b` | `Qwen/Qwen2.5-0.5B` (HF cache) | minimal working model for tests |
+
+- Tests that need a working model (any quality/size) use Qwen2.5-0.5B from
+  the HF cache and skip when it is absent — pattern:
+  `tests/unit/test_sub_bitnet_key.py`, `tests/unit/test_rsi_loop_fixes.py`.
+  Pure code-path tests keep using tiny random-init configs (`forgelm_tiny`).
+- `research/checkpoints/forgelm_v2_tokenizer/` is still the canonical
+  65k-vocab tokenizer dir (`research.tokenizer_cache.CANONICAL_TOKENIZER_PATH`);
+  tokenizer-only use is not a Jamba dependency.
+- Archived-model tests live in `tests/archive/` and are excluded from
+  collection; opt in with `FORGE_RUN_ARCHIVED=1`.
+- Residual: many production defaults still name
+  `research/checkpoints/ForgeLM_V2.safetensors` / preset `forgelm_v2`
+  (`research.paths.V2_CHECKPOINT`, `load_default_model()`,
+  `sft_train.py --checkpoint`, `forge_gui_server/deps.py` +
+  `routes/train.py`, self-play/discovery loops,
+  `scripts/run_external_eval.py`). Retargeting them is pending a decision
+  on which active model becomes the default.
+
+### Archived: ForgeLM V2 Jamba-3B (former sole base)
 
 **Base model**: ForgeLM V2 — lossless port of AI21 Jamba-Reasoning-3B.
 - 28-layer hybrid: 26 Mamba-2 SSM + 2 GQA attention layers
@@ -1467,14 +1499,15 @@ Production code: `forge/` (was `research/`, migrated commit f1a7542)
 **Server model ID**: `forgelm-v2-jamba` (DEFAULT_MODELS in forge_server.py)
 
 All prior checkpoints (Jamba_Reasoning_3B source port, ForgeLM_V2_Light*,
-evolution R30/R31 artifacts, LFM2.5 GGUFs) were deleted 2026-09 — ForgeLM V2
-Jamba is the sole base model.
+evolution R30/R31 artifacts, LFM2.5 GGUFs) were deleted 2026-09; ForgeLM V2
+itself was archived 2026-12-08 (checkpoint still on disk at the path above).
 
 ## Config Presets
 
 Config presets in `forge/config.py`:
-- `forgelm_v2` — **ForgeLM V2 Jamba-3B: THE DEFAULT AND SOLE BASE.** 28 layers
-  (26 Mamba + 2 GQA), d_model=2560, ~3.2B params.
+- `forgelm_v2` — **ForgeLM V2 Jamba-3B: ARCHIVED (2026-12-08)** — former
+  default/sole base; still the code default pending retarget (see Active
+  Models). 28 layers (26 Mamba + 2 GQA), d_model=2560, ~3.2B params.
 - `forgelm_v12_jamba` — R37 research preset derived from `forgelm_v2`
   (parent declared; Mamba-3, Kronecker embed, PIT, OutRo, ForgeHybrid — all
   zero/identity-init for lossless warm start).
@@ -2143,6 +2176,9 @@ pause/resume. Full writeup: wiki `XTAL-Rule-Crystallization`.
 ```powershell
 # Run tests
 $env:PYTHONPATH="D:\windsurf\ForgeAI"; D:\windsurf\ForgeAI\venv\Scripts\python.exe -m pytest tests/ --tb=short -q
+
+# Archived-model tests (tests/archive/: retired multi-GB checkpoints) are skipped by default
+$env:FORGE_RUN_ARCHIVED="1"; D:\windsurf\ForgeAI\venv\Scripts\python.exe -m pytest tests/archive --tb=short -q
 
 # Verify model loads
 $env:PYTHONPATH="D:\windsurf\ForgeAI"; D:\windsurf\ForgeAI\venv\Scripts\python.exe -c "from forge.model_loader import ConfigurableResearchLLM; print('OK')"
