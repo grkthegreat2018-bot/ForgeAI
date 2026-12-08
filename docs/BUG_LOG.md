@@ -1149,3 +1149,10 @@ kernel site.
 - Fix (7b4b356): scatter scores into logical position space (`positions=` argument; both `compress_kv_shared` and `SnapKVCache.compact_past_kv` pass `_forge_positions`). Dense prefill behaviour is unchanged by construction.
 - Evidence (needle, 2 seeds x ctx1024/2048 x 3 depths x 2/5% budgets): kvsquared 13 -> 16/24 (ctx2048/2% 1/6 -> 4/6), snapkv 17 -> 17/24. Teacher-forced KL (8 docs, n=128) snapkv 2.36/1.56 -> 2.36/1.57, kvsquared 2.37/1.56 -> 2.37/1.53 at 5%/10%.
 - Regression: `test_kv2_kv.py::test_span_boost_uses_logical_not_physical_adjacency`.
+
+## 2026-12-08 — Full unit run access violation in archived Jamba V2 forward test
+
+- Symptom: `Windows fatal exception: access violation` in `torch.nn.Linear.__init__` while `tests/unit/test_forgelm_v2_jamba.py::TestForgeLMV2ForwardPass::test_load_into_model` built the 3B ForgeLM V2 model in fp32 on CPU after loading the 6 GB state dict; the whole pytest process died at ~35% of the unit suite.
+- Root cause: multi-GB retired-checkpoint test inside the CPU unit suite — ~18 GB peak host RAM, fails under concurrent memory load; the model is archived per user directive (active models: granite / spark / lfm3 / qwen0.5).
+- Fix: module moved to `tests/archive/` with a conftest `collect_ignore_glob` gate, excluded from collection unless `FORGE_RUN_ARCHIVED=1`.
+- Verification: `pytest tests/archive --collect-only` collects 0 tests (exit 5) by default; with `FORGE_RUN_ARCHIVED=1` it collects 16; `pytest tests/unit --collect-only` collects 4091.
