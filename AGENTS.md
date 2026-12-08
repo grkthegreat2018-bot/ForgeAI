@@ -2269,6 +2269,13 @@ D:\windsurf\ForgeAI\venv\Scripts\python.exe D:\windsurf\ForgeAI\scripts\bench_lo
   scores never scored the unread successors, so compaction evicted them
   mid-copy ("sequential forgetting", cf. KVFetch arXiv:2610.08811 which
   recalls from a cold tier; ours is the zero-memory hot-tier variant).
+  Cold-tier recall is the second half of that KVFetch channel
+  (`FORGE_KV_COLD=1` default, `FORGE_KV_COLD_MB=1024`): SnapKV/KV² admit
+  evicted logical positions to a full-fidelity pinned-host store; when the
+  pointer's forward run crosses a hot-cache gap, missing positions are
+  spliced before the protected tail and recompete iso-budget. Augmented
+  compactions sort/stamp `_forge_positions` themselves and clear
+  `last_keep_positions`; multi-length groups skip recall/admission.
   Opt-in
   ablations: `FORGE_KV_SPAN_FORWARD=k` (causal copy-continuation lift;
   helps copy retrieval, +0.01-0.03 KL at 5-10%) and

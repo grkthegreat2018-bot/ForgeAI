@@ -73,6 +73,10 @@ class SnapKVCache:
         self.pointer_threshold = 0.05
         self.pointer_prefetches = 0
         self.last_pointer = None
+        self._cold_store = None
+        self._cold_cap_warned = False
+        self.recall_events = 0
+        self.recalled_tokens = 0
 
     def init(self, n_heads: int, head_dim: int, n_kv_heads: int,
              max_seq_len: int, device: str, dtype: torch.dtype):
@@ -119,6 +123,16 @@ class SnapKVCache:
         else:
             self.pointer_run = max(0, int(max_run))
             self.pointer_threshold = float(threshold)
+
+    def _get_cold_store(self, create=False):
+        """Enabled lazily so FORGE_KV_COLD=0 is exactly the old path."""
+        from forge.engine.kv.kv2_kv import KVColdTierStore, kv_cold_enabled
+        if not kv_cold_enabled():
+            self._cold_store = None
+            return None
+        if self._cold_store is None and create:
+            self._cold_store = KVColdTierStore()
+        return self._cold_store
 
     def bf16_or_dtype(self):
         """Return bf16 if using bf16 dtype (saves 2x VRAM for attention scores),
@@ -275,6 +289,23 @@ class SnapKVCache:
         set; hybrid conv/SSM state entries pass through by identity. Exact
         observation-window attention is available for the first post-prefill
         compaction when the engine activation capture is enabled.
+
+        With FORGE_KV_COLD enabled (default), a single uniform length group
+        admits evicted logical positions to a full-fidelity pinned-host cold
+        tier. When the decode-query copy pointer looks just before a cold
+        span, the missing positions are spliced into the candidate region
+        before the protected tail. The unmodified SnapKV scoring/eviction
+        then runs on that augmented cache with the same hot budget, so recall
+        is an iso-budget swap rather than extra hot memory.
+
+        This is the ForgeAI variant of KVFetch's temporal channel
+        (arXiv:2610.08811), replacing the filtered low-bit tier with exact
+        pinned-host K/V. Probe evidence (32-char passkey needle, lookahead
+        16, LFM3): hot-only pointer F32 23/36 exact hits, with recall 34/36;
+        the capacity floor broke (1024/2% 0/6 -> 4/6, 2048/2% 0/6 -> 6/6);
+        fair after-lookahead copy fraction 0.877 -> 0.977. LFM3 attention KV
+        is approximately 22.5 KB/token across 11 attention layers in bf16,
+        so the default 1024 MB cold cap is about 46K logical tokens.
         """
         if not isinstance(past_kv, (list, tuple)):
             return past_kv
@@ -288,11 +319,41 @@ class SnapKVCache:
 
         out = list(past_kv)
         changed = False
-        for seq_len, entries in groups.items():
-            if seq_len <= self.max_capacity:
+        single_group = len(groups) == 1
+        cold_store = self._get_cold_store(create=single_group)
+        cold_active = cold_store is not None and single_group
+        for group_seq_len, group_entries in groups.items():
+            if group_seq_len <= self.max_capacity:
                 continue
-            replay_fns = None
+            entries = group_entries
             positions = getattr(entries[0][1], "_forge_positions", None)
+            seq_len = group_seq_len
+            recall_info = None
+            if cold_active:
+                try:
+                    from forge.engine.kv.kv2_kv import (
+                        build_cold_recall_augmentation, cold_logical_positions)
+                    positions = cold_logical_positions(entries, positions)
+                    recall_info = build_cold_recall_augmentation(
+                        entries, positions, cold_store, self._query_tap,
+                        kept=self.max_capacity, recent=self.obs_window,
+                        max_run=self.pointer_run,
+                        threshold=self.pointer_threshold,
+                        tail=self.obs_window)
+                    if recall_info is not None:
+                        entries = recall_info["entries"]
+                        positions = recall_info["positions"]
+                        seq_len = int(positions.numel())
+                except Exception as e:
+                    logger.warning("SnapKV cold-tier recall failed; using "
+                                   "unaugmented compaction: %s", e)
+                    entries = group_entries
+                    positions = cold_logical_positions(
+                        entries, getattr(entries[0][1], "_forge_positions", None))
+                    seq_len = group_seq_len
+                    recall_info = None
+
+            replay_fns = None
             if (self._activation_replays
                     and all(idx in self._activation_replays
                             for idx, _k, _v in entries)):
@@ -349,8 +410,45 @@ class SnapKVCache:
                 keep = top
             for layer_idx, k, v in entries:
                 out[layer_idx] = (k[:, :, keep], v[:, :, keep])
+
+            if cold_active:
+                try:
+                    from forge.engine.kv.kv2_kv import (
+                        kv_cold_cap_bytes, update_cold_after_compaction)
+                    if recall_info is not None:
+                        kept_logical = positions[keep]
+                        order = kept_logical.argsort()
+                        sorted_positions = kept_logical.index_select(0, order)
+                        reordered = {}
+                        for layer_idx, _k, _v in entries:
+                            k_out, v_out = out[layer_idx]
+                            dim = k_out.dim() - 2
+                            order_in = order.to(k_out.device)
+                            k_sorted = k_out.index_select(dim, order_in)
+                            v_sorted = v_out.index_select(dim, order_in)
+                            k_sorted._forge_positions = sorted_positions.to(k_sorted.device)
+                            reordered[layer_idx] = (k_sorted, v_sorted)
+                        for layer_idx, entry in reordered.items():
+                            out[layer_idx] = entry
+                        self.recall_events += 1
+                        self.recalled_tokens += int(recall_info["count"])
+                    _added, capped = update_cold_after_compaction(
+                        cold_store, entries, positions, keep,
+                        (recall_info["recalled_positions"]
+                         if recall_info is not None else None),
+                        kv_cold_cap_bytes())
+                    if capped and not self._cold_cap_warned:
+                        logger.warning("SnapKV cold-tier store reached "
+                                       "FORGE_KV_COLD_MB; new admissions stop "
+                                       "until recalls free space")
+                        self._cold_cap_warned = True
+                except Exception as e:
+                    logger.warning("SnapKV cold-tier bookkeeping failed; "
+                                   "continuing without it: %s", e)
+
             self.evictions += 1
-            self.last_keep_positions = keep
+            self.last_keep_positions = (None if recall_info is not None
+                                        and cold_active else keep)
             if used_replay:
                 self.stage2_compactions += 1
             changed = True
@@ -377,9 +475,14 @@ class SnapKVCache:
         self._prefill_importance = None
         self.pointer_prefetches = 0
         self.last_pointer = None
+        self._cold_store = None
+        self.recall_events = 0
+        self.recalled_tokens = 0
         self.clear_activation_replays()
 
     def info(self) -> dict:
+        from forge.engine.kv.kv2_kv import kv_cold_enabled
+
         current_size = self.seq_len
         return {
             "type": "snapkv",
@@ -396,4 +499,12 @@ class SnapKVCache:
             "activation_replay_layers": sorted(self._activation_replays),
             "pointer_run": self.pointer_run,
             "pointer_prefetches": self.pointer_prefetches,
+            "cold_positions": (int(self._cold_store.positions.numel())
+                               if self._cold_store is not None
+                               and kv_cold_enabled() else 0),
+            "cold_bytes": (int(self._cold_store.nbytes)
+                           if self._cold_store is not None
+                           and kv_cold_enabled() else 0),
+            "recall_events": self.recall_events,
+            "recalled_tokens": self.recalled_tokens,
         }
