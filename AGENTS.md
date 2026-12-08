@@ -2293,7 +2293,13 @@ D:\windsurf\ForgeAI\venv\Scripts\python.exe D:\windsurf\ForgeAI\scripts\bench_lo
   (fair .28/.30 -> .88). Rolling re-scoring of old survivors with fresh
   decode queries was measured and rejected (no gain). 8-doc KL at
   2/5/10%, pointer vs off: snapkv 3.61/2.35/1.60 vs 3.70/2.38/1.63,
-  kvsquared 3.77/2.32/1.59 vs 3.76/2.41/1.62 nats. Teacher-forced KL (8 docs, 128 tokens) at
+  kvsquared 3.77/2.32/1.59 vs 3.76/2.41/1.62 nats. Production-path
+  confirmation with both channels at defaults (probes prodptr/prodrec):
+  16-char passkey needle 36/36 BOTH strategies at every budget incl. 2%
+  across seeds 23/31/7/42 and ctx 1024/2048/4096; production fidelity KL
+  at 2/5/10% improved to snapkv 3.08/2.00/1.40, kvsquared 3.14/2.04/1.36
+  nats with recall on (probe-level recall evidence on the 32-char passkey:
+  23/36 -> 34/36 exact hits, fair copy fraction .877 -> .977). Teacher-forced KL (8 docs, 128 tokens) at
   5%/10%: snapkv 2.36/1.57, kvsquared 2.37/1.53 nats from step 0
   (was 2.63/1.83, 2.68/1.82 before head-max/qmap); scored from step 16,
   lookahead 16 vs 0 lowers 2%/5% by 0.16-0.23/0.13 nats, neutral at
