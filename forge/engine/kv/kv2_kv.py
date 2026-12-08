@@ -224,7 +224,10 @@ def eviction_keep_mask(final_scores: torch.Tensor, compression_ratio: float,
 
 
 def span_boost_scores(scores: torch.Tensor, radius: int = 1,
-                      alpha: float = 0.35) -> torch.Tensor:
+                      alpha: float = 0.35,
+                      positions: torch.Tensor | None = None,
+                      forward: int = 0, decay: float = 0.9,
+                      sinks: int = 4) -> torch.Tensor:
     """Contiguous-span prior for copy-retrieval eviction.
 
     Independent top-k eviction often keeps most pieces of a multi-token
@@ -232,23 +235,60 @@ def span_boost_scores(scores: torch.Tensor, radius: int = 1,
     a strong token rescue its immediate neighbors without permanently
     protecting a fixed prefix/suffix. ``alpha`` is additive so the original
     importance ordering still breaks ties inside the lifted span.
+
+    ``positions`` gives each slot's original stream position. Adjacency is
+    logical: after a compaction, physically adjacent survivors can be
+    hundreds of tokens apart and must not lift each other.
+
+    ``forward`` > 0 adds a causal copy-continuation lift (stream prefetch):
+    an induction/retrieval head advances one token per decode step, so the
+    successors of a strongly attended token are the next tokens it will
+    read, while the observation window only scores the first. Successor
+    ``j+k`` inherits ``decay**(k-1)`` of token ``j``'s score; the first
+    ``sinks`` positions never act as sources (attention-sink mass is not
+    retrieval evidence).
     """
-    if radius <= 0 or alpha == 0.0 or scores.numel() == 0:
+    radius = max(int(radius), 0)
+    forward = max(int(forward), 0)
+    if (radius == 0 and forward == 0) or alpha == 0.0 or scores.numel() == 0:
         return scores
-    kernel = 2 * int(radius) + 1
-    lifted = F.max_pool1d(scores.view(1, 1, -1), kernel_size=kernel,
-                          stride=1, padding=int(radius)).view(-1)
-    return scores + float(alpha) * lifted
+    if positions is None or positions.numel() != scores.numel():
+        pos = torch.arange(scores.numel(), device=scores.device)
+    else:
+        pos = positions.to(scores.device).long()
+    base = scores.float().min()
+    dense = torch.full((int(pos.max()) + 1,), float("-inf"),
+                       dtype=torch.float32, device=scores.device)
+    dense[pos] = scores.float() - base
+    lifted = dense
+    if radius:
+        lifted = F.max_pool1d(dense.view(1, 1, -1), kernel_size=2 * radius + 1,
+                              stride=1, padding=radius).view(-1)
+    if forward:
+        decay = min(max(float(decay), 1e-6), 1.0)
+        src = dense.clone()
+        src[:max(int(sinks), 0)] = float("-inf")
+        for k in range(1, min(forward, src.numel() - 1) + 1):
+            shifted = torch.full_like(src, float("-inf"))
+            shifted[k:] = src[:-k] * decay ** (k - 1)
+            lifted = torch.maximum(lifted, shifted)
+    return scores + float(alpha) * (lifted[pos] + base).to(scores.dtype)
 
 
-def env_span_boost(scores: torch.Tensor) -> torch.Tensor:
-    """Apply the opt-in contiguous-span prior from environment settings."""
+def env_span_boost(scores: torch.Tensor,
+                   positions: torch.Tensor | None = None) -> torch.Tensor:
+    """Apply the span priors from environment settings at logical positions."""
     try:
         radius = int(os.environ.get("FORGE_KV_SPAN_RADIUS", "1"))
         alpha = float(os.environ.get("FORGE_KV_SPAN_ALPHA", "1.0"))
+        forward = int(os.environ.get("FORGE_KV_SPAN_FORWARD", "0"))
+        decay = float(os.environ.get("FORGE_KV_SPAN_DECAY", "0.9"))
+        sinks = int(os.environ.get("FORGE_KV_SPAN_SINKS", "4"))
     except ValueError:
         return scores
-    return span_boost_scores(scores, radius=radius, alpha=alpha)
+    return span_boost_scores(scores, radius=radius, alpha=alpha,
+                             positions=positions, forward=forward,
+                             decay=decay, sinks=sinks)
 
 
 def activation_replay_fn(acts: torch.Tensor, w_q: torch.Tensor | None,
@@ -645,7 +685,7 @@ def compress_kv_shared(entries: list[tuple[int, torch.Tensor, torch.Tensor]],
                                "KeyDiff-only scoring: %s", e)
     if final_scores is None:
         final_scores = proxy_shared
-    selection_scores = env_span_boost(final_scores)
+    selection_scores = env_span_boost(final_scores, cache_pos)
 
     mask = eviction_keep_mask(selection_scores, compression_ratio, keep_tail)
     keep_pos = mask.nonzero(as_tuple=True)[0]

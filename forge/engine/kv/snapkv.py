@@ -291,7 +291,7 @@ class SnapKVCache:
                 self.clear_activation_replays()
 
             from forge.engine.kv.kv2_kv import env_span_boost
-            scores = env_span_boost(scores)
+            scores = env_span_boost(scores, positions)
 
             tail = min(self.obs_window, seq_len)
             cand_end = seq_len - tail

@@ -34,6 +34,29 @@ def test_span_boost_lifts_immediate_neighbors_without_reordering_output():
     assert torch.all(boosted >= scores)
 
 
+def test_span_boost_uses_logical_not_physical_adjacency():
+    # Slots 1 and 2 are physically adjacent survivors 500 tokens apart.
+    scores = torch.tensor([0.1, 1.0, 0.2, 0.3])
+    positions = torch.tensor([0, 10, 510, 511])
+    boosted = span_boost_scores(scores, radius=1, alpha=1.0, positions=positions)
+    assert torch.allclose(boosted[1], scores[1] * 2)       # no live neighbor
+    assert torch.allclose(boosted[2], scores[2] + scores[3])  # true neighbor
+    dense = span_boost_scores(scores, radius=1, alpha=1.0)
+    assert torch.allclose(dense[2], scores[2] + scores[1])  # physical semantics
+
+
+def test_span_boost_forward_prefetches_successors_not_sinks():
+    scores = torch.zeros(16)
+    scores[0] = 5.0                       # attention sink
+    scores[8] = 1.0                       # retrieved first subtoken
+    boosted = span_boost_scores(scores, radius=0, alpha=1.0,
+                                forward=3, decay=0.5, sinks=4)
+    assert torch.allclose(boosted[9:12], torch.tensor([1.0, 0.5, 0.25]))
+    assert boosted[12] == 0.0 and boosted[7] == 0.0   # causal, bounded
+    assert torch.all(boosted[1:4] == 0.0)             # sink is not a source
+    assert boosted[8] == 2.0
+
+
 def test_head_aggregate_max_keeps_retrieval_head_signal(monkeypatch):
     # Head 0 retrieves distant key 2; heads 1-3 attend locally to key 7.
     attn = torch.zeros(1, 4, 3, 8)
