@@ -1353,3 +1353,44 @@ Findings:
 - The paper says code is at https://github.com/goombalab/ark, but the repository currently exists and is empty. Treat the release claim as unverified.
 - ForgeAI port implication: Ark is architectural write-time routing, not a drop-in KV eviction strategy. Port-first path should add a zero-init/attention-biased router, retain all tokens in KV initially, and use recurrent/GDN2 readout only after bit-exact checkpoint loading is proven. Training needs sampled-query distillation plus pooled compression pressure.
 - fla 0.6.1 was released 2026-12-03. Relevant additions since installed 0.5.2 include GDN2 backend registration, dynamic short convolution, GSA2/Oja2, GKA, CAT, YOCO, PGDN/PKDA (0.6.0), and MoBA/FlashMoBA (0.5.0). PyPI declares `transformers >=5.6.2,<6`, so the existing transformers-4 blocker remains decisive.
+
+
+## Targeted verification — 2026-12-08: copy-pointer prefetch vs. temporal KV recall
+
+Search terms exhausted:
+- `KV cache eviction induction head copy pointer protect next tokens successor prefetch decoding`
+
+Sites visited:
+- https://arxiv.org/html/2610.08811 (KVFetch, full method sections 3.2-3.6)
+
+Seen in results, not opened: OasisKV (arXiv:2608.08097, lookahead sparse
+prefetch for offloaded in-decode KV), SpeCache (arXiv:2503.16163,
+speculative-token KV prefetch from CPU), Conf-KV (arXiv:2605.24786,
+confidence-adaptive eviction budget).
+
+Findings:
+- KVFetch (`Temporal Prefetching for the Missing Half of KV Cache
+  Compression`, arXiv:2610.08811) names the failure ForgeAI's LFM3 needle
+  bench exposed: *sequential forgetting* — content-scored eviction keeps a
+  span's head but drops its low-scoring successors, so verbatim copying
+  breaks irreversibly mid-span (86% of the residual gap to full KV on
+  RULER-16K in their analysis; better scoring/budgets/re-scoring do not
+  fix it). Mechanism: 4-bit cold tier for low-frequency literal runs
+  (capped 5% of L), a per-layer monotone read pointer from the attention
+  peak (advance 0<d<=4, stall, jump/reset), copy-mode trigger (>=2 advances
+  in 8 steps), and iso-budget prefetch-and-swap of k=8 positional
+  successors. Reported: RULER-16K verbatim copy 0.8 -> 78.4, 13-task +8.4,
+  LongBench neutral (channel dormant).
+- ForgeAI's copy-pointer prefetch (2026-12-08) is the zero-memory hot-tier
+  half of that idea, found independently by the needle probes: the newest
+  decode query's strongest non-local attended position (head/layer max over
+  full-attention layers) protects its forward run from eviction, ungated.
+  LFM3-1.7B: 16-char passkey 27/36 -> 36/36 (snapkv) and 25/36 -> 36/36
+  (kvsquared); 8-doc teacher-forced KL improves at 5%/10% budgets, so the
+  ungated channel is not a natural-text tax on code/markdown.
+- Port implication / next round: recall needs a cold tier. On this box a
+  full-fidelity pinned-host tier is cheap (LFM3 attention KV is ~22.5 KB per
+  token, ~46 MB for a 2K prompt), so the KVFetch admission filter and 4-bit
+  quantization are unnecessary at these lengths; probe
+  `.devin/recall_patch.py` measures iso-budget recall on top of the hot
+  pointer.

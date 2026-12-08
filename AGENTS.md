@@ -2259,7 +2259,17 @@ D:\windsurf\ForgeAI\venv\Scripts\python.exe D:\windsurf\ForgeAI\scripts\bench_lo
   keep single-token decode inputs, so the first generated tokens' real
   queries vote on survivors; a request ending inside the window releases
   the capture, and an engine whose decode bypasses the hooks (graph
-  replay) self-disables lookahead after one warned request. Opt-in
+  replay) self-disables lookahead after one warned request. Copy-pointer
+  prefetch is on by default (`FORGE_KV_POINTER=32`, threshold
+  `FORGE_KV_POINTER_THR=0.05`, run capped at kept//3): `DecodeQueryTap`
+  keeps the newest decode query per full-attention layer, and at every
+  compaction the logical forward run of its strongest non-local attended
+  position is forced into the keep set. Induction heads step the copy
+  source forward one position per generated token, but static/observation
+  scores never scored the unread successors, so compaction evicted them
+  mid-copy ("sequential forgetting", cf. KVFetch arXiv:2610.08811 which
+  recalls from a cold tier; ours is the zero-memory hot-tier variant).
+  Opt-in
   ablations: `FORGE_KV_SPAN_FORWARD=k` (causal copy-continuation lift;
   helps copy retrieval, +0.01-0.03 KL at 5-10%) and
   `FORGE_KV_HEAD_AGG=hnorm|rank`. Measurements (LFM3-1.7B): short-passkey
@@ -2269,7 +2279,14 @@ D:\windsurf\ForgeAI\venv\Scripts\python.exe D:\windsurf\ForgeAI\scripts\bench_lo
   uncompressed, so use `--passkey-extra`; 20-token passkey exact hits
   0/36 -> 8/36 at lookahead 8, ~33-token passkey 0/36 at every setting
   (correct-prefix fraction .19/.29 -> .65/.66 at 16, mostly the
-  uncompressed window). Teacher-forced KL (8 docs, 128 tokens) at
+  uncompressed window). With copy-pointer prefetch (production default):
+  16-char passkey needle 36/36 for BOTH snapkv and kvsquared through the
+  pure production path at every budget incl. 2% (seeds 23+31, fair
+  after-lookahead copy fraction 1.000); 32-char passkey 18/36 -> 23/36
+  (fair .28/.30 -> .88). Rolling re-scoring of old survivors with fresh
+  decode queries was measured and rejected (no gain). 8-doc KL at
+  2/5/10%, pointer vs off: snapkv 3.61/2.35/1.60 vs 3.70/2.38/1.63,
+  kvsquared 3.77/2.32/1.59 vs 3.76/2.41/1.62 nats. Teacher-forced KL (8 docs, 128 tokens) at
   5%/10%: snapkv 2.36/1.57, kvsquared 2.37/1.53 nats from step 0
   (was 2.63/1.83, 2.68/1.82 before head-max/qmap); scored from step 16,
   lookahead 16 vs 0 lowers 2%/5% by 0.16-0.23/0.13 nats, neutral at
