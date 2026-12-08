@@ -2216,18 +2216,37 @@ D:\windsurf\ForgeAI\venv\Scripts\python.exe D:\windsurf\ForgeAI\scripts\bench_lo
   (`FORGE_KV_HEAD_AGG=max`, default; `mean` = old behavior), and slots
   outside the prefill (generated tokens) get their KeyDiff proxy
   quantile-mapped onto the exact-score scale (`FORGE_KV_PROXY_QMAP=1`) -
-  raw mixing compared incommensurable units. Needle grid (seeds 23+31,
-  ctx 1024+2048, depths .1/.5/.9, budgets 2/5/10%): snapkv 29/36,
-  kvsquared 25/36 (standard 36/36); the 2% budget remains the weak cell.
-  Teacher-forced KL (8 docs, 128 tokens): snapkv 2.36/1.56, kvsquared
-  2.37/1.56 nats at 5%/10% (was 2.63/1.83, 2.68/1.82). Teacher-forced fidelity harness
+  raw mixing compared incommensurable units. The span prior measures
+  adjacency in logical stream positions (`_forge_positions`), never
+  physical slots. The first compaction waits `FORGE_KV_LOOKAHEAD=16`
+  decode steps (default; LAQ-style lookahead observation): capture hooks
+  keep single-token decode inputs, so the first generated tokens' real
+  queries vote on survivors; a request ending inside the window releases
+  the capture, and an engine whose decode bypasses the hooks (graph
+  replay) self-disables lookahead after one warned request. Opt-in
+  ablations: `FORGE_KV_SPAN_FORWARD=k` (causal copy-continuation lift;
+  helps copy retrieval, +0.01-0.03 KL at 5-10%) and
+  `FORGE_KV_HEAD_AGG=hnorm|rank`. Measurements (LFM3-1.7B): short-passkey
+  needle grid (pre-lookahead, seeds 23+31, ctx 1024+2048, depths
+  .1/.5/.9, budgets 2/5/10%) snapkv 29/36, kvsquared 25/36 (standard
+  36/36) - with lookahead >= answer length that grid is trivially
+  uncompressed, so use `--passkey-extra`; 20-token passkey exact hits
+  0/36 -> 8/36 at lookahead 8, ~33-token passkey 0/36 at every setting
+  (correct-prefix fraction .19/.29 -> .65/.66 at 16, mostly the
+  uncompressed window). Teacher-forced KL (8 docs, 128 tokens) at
+  5%/10%: snapkv 2.36/1.57, kvsquared 2.37/1.53 nats from step 0
+  (was 2.63/1.83, 2.68/1.82 before head-max/qmap); scored from step 16,
+  lookahead 16 vs 0 lowers 2%/5% by 0.16-0.23/0.13 nats, neutral at
+  10%. Teacher-forced fidelity harness
   `scripts/bench_kv_fidelity.py` (KL / top-1 vs standard, JSONL
   `.devin/kv_fidelity_results.jsonl`) complements the needle bench —
   windowed SWA replay won on 10% fidelity but lost 10-12 needle hits.
   Wider query windows were measured and rejected: `--query-window 32`
   diluted terminal-question evidence and reduced hits. Needle harness:
   `scripts/bench_kv_needle.py` (JSONL `.devin/kv_needle_results.jsonl`,
-  rows carry `seed`/`tag`).
+  rows carry `seed`/`tag`/`lookahead`; `--passkey-extra N` for long
+  answers); fidelity `--score-from K` excludes the first K steps for
+  every variant.
   `CudaGraphRunner` dead path removed; `use_spec_attn` flag deleted from
   all six plumbing sites.
 - **A4 fla kernels** (`forge/keys/attention/fla_delta.py`): KDA +

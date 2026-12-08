@@ -1141,3 +1141,11 @@ kernel site.
 - Fix: `merge_exact_scores()` quantile-maps proxy-scored slots onto the exact-score distribution (`FORGE_KV_PROXY_QMAP=1`, default). Same change set adds head-max replay aggregation (`FORGE_KV_HEAD_AGG=max`).
 - Evidence (8 docs x 128 teacher-forced tokens): KL at 5%/10% budget snapkv 2.63/1.83 -> 2.36/1.56, kvsquared 2.68/1.82 -> 2.37/1.56 nats; needle snapkv 28->29/36, kvsquared 23->25/36 (needle deltas within noise).
 - Regressions: `test_kv2_kv.py::test_merge_exact_scores_quantile_maps_proxy_slots`, `::test_head_aggregate_max_keeps_retrieval_head_signal`.
+
+## 2026-12-08 — Compressed-KV span prior lifted physically adjacent, logically distant survivors
+
+- Symptom: after the first compaction, a lone passkey survivor sitting physically next to the question block was lifted by question-token scores (and vice versa), so repeated decode compactions ranked survivors partly by slot adjacency instead of evidence.
+- Root cause: `span_boost_scores()` max-pooled over physical cache slots; once `_forge_positions` is non-contiguous, neighbouring slots can be hundreds of stream positions apart.
+- Fix (7b4b356): scatter scores into logical position space (`positions=` argument; both `compress_kv_shared` and `SnapKVCache.compact_past_kv` pass `_forge_positions`). Dense prefill behaviour is unchanged by construction.
+- Evidence (needle, 2 seeds x ctx1024/2048 x 3 depths x 2/5% budgets): kvsquared 13 -> 16/24 (ctx2048/2% 1/6 -> 4/6), snapkv 17 -> 17/24. Teacher-forced KL (8 docs, n=128) snapkv 2.36/1.56 -> 2.36/1.57, kvsquared 2.37/1.56 -> 2.37/1.53 at 5%/10%.
+- Regression: `test_kv2_kv.py::test_span_boost_uses_logical_not_physical_adjacency`.
