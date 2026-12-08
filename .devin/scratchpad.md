@@ -4806,3 +4806,66 @@ budget-neutral swaps, sorted-position merge.
   forge/config.py, GUI server, training runners, self-play — user must
   pick the default (granite/spark/lfm3). Qwen2.5-0.5B is only the
   minimal-test model.
+
+
+## ForgeLM_V2 production-default retarget inventory (prepared 2026-12-08; awaiting user's default-model choice)
+
+Files referencing `ForgeLM_V2.safetensors` / `forgelm_v2_tokenizer`, by role:
+
+PRODUCTION DEFAULTS (retarget once user picks default model):
+- `research/paths.py:34` — V2_CHECKPOINT constant, root of most lookups
+- `forge/config.py:692` — default checkpoint comment/config
+- `forge/engine/forge_engine.py` — engine default resolution
+- `forge/engine/engine_common.py` — tokenizer fallback: vocab!=151936 ->
+  forgelm_v2_tokenizer path (Qwen vocab already dispatches to HF)
+- `research/tokenizer_cache.py` — canonical tokenizer constant +
+  legacy redirects. CAUTION: still wired as canonical fallback despite
+  legacy name; do not blindly rename.
+- `forge/training/runners/sft_train.py` — training runner default
+- `forge/self_play/infinite_loop.py`, `self_play_sandbox.py`,
+  `discovery/*.py` (qwen_adapter, finetune, fast_eval, epoch_manager,
+  discovery_loop) — self-play defaults
+
+EXAMPLES/ONE-OFFS (low priority, mostly historical):
+- `research/cloud/vast_connector.py`, `research/vision/port_v10_to_v11.py`
+- `scripts/bench_weight_io.py`, `bench_gate_route.py`
+
+TESTS:
+- `tests/conftest.py` — v2_assets fixture gates on tokenizer dir only;
+  if checkpoint moves, fixture/module skip needs updating or tests fail
+  rather than skip
+- `tests/integration/test_quant_parity.py` — direct reference
+- `tests/archive/test_forgelm_v2_jamba.py` — already archived (1160724)
+
+LOCAL ASSETS: `research/checkpoints/ForgeLM_V2.safetensors` (5.96GB) still
+present; `research/checkpoints/archive/` exists with archived Spark SP
+artifacts. Moving the asset is a user decision — do AFTER references
+migrate, not before.
+
+ACTIVE MODEL PATHS for the retarget: lfm3 = research/checkpoints/lfm3_1p7b_cc;
+spark = research/checkpoints/spark_x26_1p7b(/_fq); granite =
+research/checkpoints/parable_granite41_3b (granite41_3b_base is TRUNCATED —
+do not use); qwen25_05b = HF cache minimal-test only.
+
+
+## Open questions / next-round candidates (2026-12-08 handoff)
+
+1. Quantize x compressed-KV interaction: benches all ran quantize=None.
+   SnapKV/KV2 operate on fp functional caches; int4/int8/int8 PreAllocatedKVCache
+   is a different cache family — verify whether the strategies are composable,
+   mutually exclusive, or silently degrade. Production users will want both.
+2. CUDA-graph decode + DecodeQueryTap: unit tests cover stale-drop logic but
+   no end-to-end graph-replay evidence. The design self-disables honestly
+   (step_boundary drops hook-less entries); verify once with
+   use_breakable_cuda_graph=True that no warnings spam and quality holds.
+3. KVFetch faithful port comparison: admission filter + 4-bit cold tier +
+   copy-mode gating vs our ungated full-fidelity variant — ablation would
+   quantify whether gating matters at longer contexts (8k+).
+4. ctx1024/2% residual failures (pk32: snapkv 2/6, kv2 1/6 misses): hot
+   budget 20 tokens vs ~40-token copy — recall must cycle the passkey
+   through in chunks; investigate whether larger pointer run (uncapped)
+   or anticipatory prefetch (pointer velocity prediction) closes it.
+5. Multi-length-group compaction skips recall entirely — honest fallback,
+   but mixed-length batched serving loses the temporal channel.
+6. Unit gate must NEVER overlap GPU benchmark processes (CUDA OOM cascade,
+   FAILURE_CATALOG 2026-12-08). Serialize.
