@@ -4904,3 +4904,36 @@ Investigated after the copy-pointer/cold-recall round. Precise state:
   work blockwise. Meanwhile the cold tier already provides the dominant
   memory relief at long context: hot stays small, evicted mass lives on
   pinned host RAM at full fidelity.
+
+
+## ctx1024/2% pk32 residual failure analysis (2026-12-09) — pointer aliasing, not eviction
+
+The 3 remaining prodrec32 failures (snapkv 2/36, kvsquared 1/36 misses,
+all ctx1024/2% — hot budget 20 vs ~40-token copy) are NOT depth-clustered
+and NOT eviction failures:
+
+- snapkv seed23 d0.1: copy correct through 7 of 8 groups then degrades;
+  final_passkey survivors = 0 (!) — the copy was driven almost entirely
+  by cold recall churning chunks through a 20-token hot window.
+- snapkv seed31 d0.9: correct until group 7, then RE-COPIES an earlier
+  segment (`...KZ9G` correct, then `WDV-KWDZ-A3` repetition loop).
+- kvsquared seed31 d0.9: correct until `KZ9` then degenerates to `YZZZZZZZ`.
+
+Diagnosis: induction-head aliasing. Passkeys are random but locally
+repetitive (shared alphabet, repeated bigrams); near the end of a long
+copy the newest query's attention argmax locks onto a visually-similar
+EARLIER position, the pointer jumps backward, recall fetches the wrong
+chunk, and the copy loops or collapses. This is exactly the failure
+KVFetch's read-pointer monotonicity rules guard against: advance must be
+0 < d <= 4 forward per step; backward jumps signal copy-mode exit, not a
+new copy source.
+
+Next-round fix (design): temporal consistency gating on the pointer —
+per cache, remember the previous compaction's pointer position and reject
+(or penalize) backward/off-velocity peaks: pick the highest-attention
+position consistent with forward advance within tolerance of the last
+pointer, fall back to ungated argmax only when no consistent peak exists
+(copy genuinely restarting). Implementation surface: pointer_prefetch_scores
+gains optional prev_pointer/monotone params; caches store last_pointer
+already (telemetry) — wire it through. Evidence target: prodrec32
+ctx1024/2% should go 4-5/6 -> 6/6 without regressing fidelity.
