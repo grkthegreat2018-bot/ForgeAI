@@ -183,6 +183,19 @@ class ModelLoader:
         sf_paths = sorted(ckpt_dir.glob("model-*.safetensors"))
         if not sf_paths:
             sf_paths = sorted(ckpt_dir.glob("*.safetensors"))
+        if not sf_paths:
+            # A checkpoint directory with no safetensors at all is never a
+            # valid checkpoint (e.g. a tokenizer-only HF snapshot). Returning
+            # an empty state here silently produced an all-zero-weight model
+            # that "loaded" and generated garbage (2026-12-09: qwen25_05b
+            # through load_engine emitted '!!!!!!!').
+            present = sorted(p.name for p in ckpt_dir.iterdir())[:8]
+            raise FileNotFoundError(
+                f"Checkpoint directory '{ckpt_dir}' contains no "
+                f"*.safetensors weight files (found: {present}). The model "
+                f"would load as all-zero weights — refusing to silently "
+                f"produce a garbage model. Re-download the checkpoint or "
+                f"point at the correct path.")
 
         # Fast path: fastsafetensors async GPU loading (all shards at once)
         if device.type == "cuda":

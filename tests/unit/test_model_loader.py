@@ -641,3 +641,34 @@ class TestConfigurableResearchLLMGPU:
         assert logits.shape == (1, 4, cfg.vocab_size)
         assert logits2.shape == (1, 1, cfg.vocab_size)
         assert logits.is_cuda
+
+
+# ── Sharded-safetensors directory guard (2026-12-09) ─────────────────────────
+
+
+class TestShardedSafetensorsGuard:
+    """A checkpoint dir with no *.safetensors must raise loudly — the old
+    empty-state return silently produced an all-zero-weight model."""
+
+    def test_empty_dir_raises(self, tmp_path):
+        from forge.model.loader import ModelLoader
+        with pytest.raises(FileNotFoundError, match="no"):
+            ModelLoader._load_sharded_safetensors(
+                tmp_path, None, device=torch.device("cpu"))
+
+    def test_tokenizer_only_dir_raises(self, tmp_path):
+        from forge.model.loader import ModelLoader
+        for name in ("merges.txt", "tokenizer.json", "vocab.json"):
+            (tmp_path / name).write_text("{}", encoding="utf-8")
+        with pytest.raises(FileNotFoundError) as exc:
+            ModelLoader._load_sharded_safetensors(
+                tmp_path, None, device=torch.device("cpu"))
+        assert "tokenizer.json" in str(exc.value)
+
+    def test_real_shard_still_loads(self, tmp_path):
+        from safetensors.torch import save_file
+        from forge.model.loader import ModelLoader
+        save_file({"w": torch.ones(2, 2)}, str(tmp_path / "model-00001-of-00001.safetensors"))
+        state = ModelLoader._load_sharded_safetensors(
+            tmp_path, None, device=torch.device("cpu"))
+        assert "w" in state and float(state["w"].sum()) == 4.0
