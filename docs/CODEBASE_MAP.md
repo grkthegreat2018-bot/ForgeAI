@@ -9,7 +9,8 @@ edit rules), `.devin/config.json` (machine-readable env/test facts).
 | Task | Start at | Verify with |
 |---|---|---|
 | Change inference behavior | `forge/engine/forge_engine.py` (+ its `engine_*` mixin) | `tests/unit/` + `scripts/bench_load_time.py` |
-| Add/change a KV-cache strategy | `forge/engine/kv/` (32 impls) — reuse `build_kv_cache` registry | unknown names must raise (EC-019) |
+| Add/change a KV-cache strategy | `forge/engine/kv/` (33 impls) — reuse `build_kv_cache` registry | unknown names must raise (EC-019) |
+| Change live KV compaction/copy retrieval | `kv/snapkv.py` + `kv/kv2_kv.py` (live seam `compact_past_kv`); copy-pointer `DecodeQueryTap` + cold tier `KVColdTierStore` in `kv2_kv.py` | survivor RoPE time via `_forge_positions`/`_forge_logical_len`; benches `scripts/bench_kv_needle.py`/`bench_kv_fidelity.py` |
 | Change preallocated/KV bit packing | `forge/model/kv_cache.py` + `forge/quant/kvq.py` (+ CUDA `forge/quant/kvq_triton.py`) | packed storage must dequantize on the real attention read path |
 | Add a decoding strategy | `forge/decoding/` + `build_decoding` registry | spec rollback via `_spec_snapshot/_repair` |
 | Tune speculative depth | `forge/decoding/spec_adapt.py` + `MTPSelfSpecDecoding` | output must remain verification-decided |
