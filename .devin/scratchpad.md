@@ -4869,3 +4869,38 @@ do not use); qwen25_05b = HF cache minimal-test only.
    but mixed-length batched serving loses the temporal channel.
 6. Unit gate must NEVER overlap GPU benchmark processes (CUDA OOM cascade,
    FAILURE_CATALOG 2026-12-08). Serialize.
+
+
+## Quantize x compressed-KV composability — RESOLVED as architecture question (2026-12-08)
+
+Investigated after the copy-pointer/cold-recall round. Precise state:
+
+- `snapkv_4bit` (forge/engine/kv_backend.py:625+) already implements the
+  correct composition in principle — evict first (token-count axis), then
+  Hadamard-INT4 quantize survivors (bit-width axis); claimed ~16x combined
+  at budget 512/ctx2048. BUT it is a preallocated-style cache with its own
+  append(k, v, position, attention_weights)/get API, NOT part of the live
+  functional-cache seam — it sits in the dormant zoo (`decode_live: False`,
+  append/get never invoked by the decode loop).
+- The LIVE seam is `compact_past_kv(past_kv)` operating on the engine's
+  plain per-layer (k, v) fp tensor tuples. SnapKVCache/KVSquaredKVCache
+  are functional caches that rewrite those tuples in place; attention
+  reads the tuples directly as fp tensors with no cache-object indirection
+  on the read path.
+- Therefore live compressed KV is fp16/bf16-only today, and making
+  eviction x quantization composable in production requires one of:
+  a. a quantized tensor wrapper carried inside the (k, v) entries that
+     attention-consuming sites transparently dequantize (touchy — many
+     readers: attention forward, SWA mask logic, activation replay,
+     pointer tap q@k, span/pointer scoring); or
+  b. dequantize-on-compact + requantize-on-writeback inside the cache
+     (loses most of the memory win since hot storage stays fp between
+     compactions); or
+  c. wiring the preallocated snapkv_4bit append/get path into the decode
+     loop as a parallel live seam (large architectural change).
+- Verdict: real but non-trivial next round; the right design is probably
+  (a) with the dequant localized to the attention matmul sites, since
+  scoring paths already operate on logical-position subsets and could
+  work blockwise. Meanwhile the cold tier already provides the dominant
+  memory relief at long context: hot stays small, evicted mass lives on
+  pinned host RAM at full fidelity.
