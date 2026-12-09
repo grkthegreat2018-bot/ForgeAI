@@ -1152,8 +1152,16 @@ class _GenerationMixin:
         host RAM bounded on the 32GB box.
         """
         self._kv2_drop_lookahead()
-        self._kv_pointer_sync()
         cache = getattr(self, "kv_cache", None)
+        if cache is not None and hasattr(cache, "compact_past_kv"):
+            # The strategy object is engine-owned and outlives requests, but
+            # survivor positions, exact prefill importance, and the cold tier
+            # are all indexed by stream-local logical position.  Without a
+            # request boundary reset, the next prompt both scores itself with
+            # the previous prompt's importance vector and dedupes/recalls
+            # foreign K/V bytes at the same small positions.
+            cache.clear()
+        self._kv_pointer_sync()
         if cache is None or not hasattr(cache, "set_activation_replays"):
             return None
         capture_threshold = getattr(
