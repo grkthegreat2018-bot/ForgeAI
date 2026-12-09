@@ -313,6 +313,7 @@ def main() -> None:
                     "passkey_extra": args.passkey_extra,
                     "lookahead": eng._kv2_lookahead_steps(),
                     "pointer": eng._kv_pointer_settings()[0],
+                    "cold": int(os.environ.get("FORGE_KV_COLD", "1") not in ("0", "off", "false")),
                     "tag": args.tag,
                     **r,
                 }
