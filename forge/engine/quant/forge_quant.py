@@ -135,8 +135,15 @@ if _HAS_TRITON:
     ):
         """Batched sibling of _fq_int4_gemv_kernel: out[m,r] for a
         (BLOCK_N x BLOCK_M) tile per program. Same nibble layout; the
-        per-group inner product uses tl.dot (ieee — the GEMV's fp32 FMA
-        accumulates exactly, TF32 would silently degrade 4-bit math).
+        per-group inner product uses tl.dot on bf16 tensor cores with
+        fp32 accumulation. bf16 is EXACT for this use case: dequantized
+        int4 values are integers in [-8, 7] (exactly representable), and
+        production activations are bf16-native — the fp32 upcast in the
+        load below downcasts back losslessly. (The earlier fp32-ieee dot
+        was numerically identical for bf16-originated activations but
+        ~10x slower: ieee fp32 dot cannot use tensor cores, and at M>=2
+        the kernel left the memory-bound regime entirely — 253us/call
+        measured on RTX 5070 vs the ~30us weight-read floor.)
         BLOCK_M is padded up to the 16-row tl.dot floor and masked, so
         M in 2..32 maps to BLOCK_M 16 or 32 on a per-N-block grid.
         """
@@ -154,14 +161,17 @@ if _HAS_TRITON:
                         mask=rmask[:, None], other=0)
             lo = (b & 0x0F).to(tl.float32) - 8.0
             hi = (b >> 4).to(tl.float32) - 8.0
-            w = tl.interleave(lo, hi)                    # (BN, GS)
             xoff = g * GS + tl.arange(0, GS)
             xv = tl.load(x_ptr + ms[:, None] * stride_x + xoff[None, :],
-                         mask=mmask[:, None], other=0.0).to(tl.float32)
+                         mask=mmask[:, None], other=0.0)
+            # int4 values are integers in [-8,7] — exact in both bf16 and
+            # fp16. Match the activation tensor-core dtype (xv arrives
+            # pre-converted: bf16 for bf16-native activations — lossless
+            # round-trip — fp16 otherwise for its wider mantissa).
+            w = tl.interleave(lo, hi).to(xv.dtype)       # (BN, GS)
             sc = tl.load(scales_ptr + rows * n_groups + g,
                          mask=rmask, other=0.0).to(tl.float32)
-            acc += tl.dot(w, tl.trans(xv),
-                          input_precision="ieee") * \
+            acc += tl.dot(w, tl.trans(xv)) * \
                 (sc * 0.14285714285714285)[:, None]
         tl.store(out_ptr + ms[:, None] * N + rows[None, :],
                  tl.trans(acc),
@@ -278,6 +288,9 @@ class ForgeQuantLinear(QuantizedLinearMixin):
         # Batched fused path (_fq_int4_gemm_kernel): M <= this uses the
         # packed Triton GEMM instead of dequant+cuBLAS.
         self._fused_gemm_max_m = 32
+        # Cache for the int8→activation-dtype cast of the constant sparse
+        # outlier weights (was re-cast every forward — ~27us/layer eager).
+        self._sparse_cast_cache: torch.Tensor | None = None
         self._rot_cache: dict = {}               # device -> ±1 diag (K_pad,)
         self.lora_adapter: nn.Module | None = None
         # FP16 low-rank residual patch (ForgeQ-R): W ≈ deq(Q) + res_a @ res_b,
@@ -388,24 +401,45 @@ class ForgeQuantLinear(QuantizedLinearMixin):
             xv = x2d
             if xv.shape[1] < K_pad:
                 xv = F.pad(xv, (0, K_pad - xv.shape[1]))
+        # Tensor-core operand dtype: bf16 activations round-trip exactly
+        # (production decode is bf16-native); anything else (fp32 tests,
+        # fp32 Hadamard rotation output) converts to fp16 — 10-bit
+        # mantissa vs bf16's 8, and int4/scale math is exact in both.
+        if xv.dtype == torch.bfloat16:
+            pass
+        elif xv.dtype == torch.float16:
+            pass
+        else:
+            xv = xv.to(torch.float16)
         xv = xv.contiguous()
         out = torch.empty(M, N, device=dev, dtype=torch.float32)
-        if N >= 2048:
-            BLOCK_N, num_warps = 128, 8
-        else:
-            BLOCK_N, num_warps = 32, 4
+        # Launch config swept on RTX 5070 (2026-12-09, N=2048 K=2048
+        # M=16, .devin/splitk_sweep.log): BLOCK_N=64/w4/stages3 hits
+        # ~17us vs 24us at the old 128/8/default — num_stages=3 pipelines
+        # the group loop's dependent load→unpack→dot chain, and 64-wide
+        # row blocks double occupancy on the 48-SM part. Split-K measured
+        # only ~2us further and costs atomics + output zeroing, so it is
+        # not worth the complexity at these shapes.
+        BLOCK_N = 64 if N >= 1024 else 32
+        num_warps = 4
         BLOCK_M = 16 if M <= 16 else 32
-        if BLOCK_M == 32 and BLOCK_N == 128:
-            # (128N x 128K) fp32 w-tile + (32M x 128K) x-tile + dot
-            # staging > 99KB smem on SM120 — halve the row block.
-            BLOCK_N = 64
         _fq_int4_gemm_kernel[((N + BLOCK_N - 1) // BLOCK_N,)](
             xv, packed, scales, out, M, N, n_groups,
             packed.shape[1], xv.stride(0),
             GS=self.group_size, BLOCK_N=BLOCK_N, BLOCK_M=BLOCK_M,
-            num_warps=num_warps)
-        # INT8 sparse outlier correction — original basis
-        sp = self.sparse_packed.data.to(x2d.dtype) @ x2d.T  # (n_sparse, M)
+            num_warps=num_warps, num_stages=3)
+        # INT8 sparse outlier correction — original basis. The int8→fp32
+        # conversion of the CONSTANT packed weights is cached (was
+        # re-cast every forward, ~27us/layer eager). fp32 deliberately:
+        # these rows exist BECAUSE they are the high-magnitude outliers —
+        # rounding their correction to bf16 (the old x-dtype cast)
+        # threw away half the precision the int8 storage buys, for a
+        # matmul that is tiny (n_sparse x K x M) either way.
+        spw = self._sparse_cast_cache
+        if spw is None or spw.device != dev:
+            spw = self.sparse_packed.data.to(dev, torch.float32)
+            self._sparse_cast_cache = spw
+        sp = spw @ x2d.float().T                      # (n_sparse, M)
         sp = sp * self.sparse_scales.data.to(sp.dtype)      # (n_sparse, 1)
         out.index_add_(1, self.sparse_indices.data.to(dev),
                        sp.T.to(torch.float32))
@@ -461,6 +495,7 @@ class ForgeQuantLinear(QuantizedLinearMixin):
         w_sparse_norm = (w_sparse / sparse_scales).clamp(-128, 127)
         sparse_q = torch.round(w_sparse_norm).clamp(-128, 127).to(torch.int8)
         self.sparse_packed.data.copy_(sparse_q)
+        self._sparse_cast_cache = None  # repack invalidates the cast cache
 
         # 3. Quantize dense in the STORAGE basis: zero the outlier rows
         # (zero rows stay zero under rotation), then pad/quantize.

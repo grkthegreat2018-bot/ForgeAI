@@ -1173,3 +1173,35 @@ kernel site.
 - Root cause: the HF cache snapshot (`models--Qwen--Qwen2.5-0.5B`) contained ONLY tokenizer files (merges/vocab/tokenizer.json) — no `model.safetensors`, not even `config.json` — probably a partial tokenizer-only fetch. Every directory-load call site in `forge/model/loader.py` funnels to `_load_sharded_safetensors`, which globbed `*.safetensors`, found none, and returned an EMPTY state dict; strict=False loading then left all 291 parameters at zero-init with zero warnings. Any qwen-based test or experiment on this box was vacuous: tests pass because they only need shape-mechanical correctness, quality measurements were garbage.
 - Fix: `_load_sharded_safetensors` now raises FileNotFoundError listing what the dir actually contains when no safetensors exist (forge/model/loader.py); regression tests in tests/unit/test_model_loader.py::TestShardedSafetensorsGuard. Weights re-downloaded via snapshot_download (model.safetensors 942MB); qwen now generates coherently.
 - Lesson reinforced: a model that loads without error is NOT evidence of a working model — the minimal smoke check is greedy generation of a canonical prompt. The 2026-12-09 model competition harness now catches this class of failure through the corpus-NLL-equals-ln(vocab) signature.
+
+## 2026-12-09 — activate(quantize=None) does not restore unquantized inference
+
+### Symptom
+After `eng.activate(quantize=None)` on a previously quantized engine,
+forward passes still run the ForgeQuant int4 Triton kernels. Weight
+tensors are copied back, VRAM grows (bf16 copies alongside packed
+storage), but decode speed is unchanged — quantization is "sticky".
+
+### Root cause
+`quantize_model_forge_quant` REPLACES `nn.Linear` modules with
+`ForgeQuantLinear` objects. `_restore_original_weights` only copies
+saved fp32/bf16 data into `param.data` — it cannot restore anything
+because (a) the module objects are still ForgeQuantLinear (forward runs
+the packed kernel regardless of what `.data` holds), and (b) the
+quantized module's parameters are packed nibbles/scales — wrong shape
+for the original weights entirely. A correct restore must re-swap the
+module objects: rebuild `nn.Linear` from the saved weight snapshot and
+`setattr` it back into the module tree, then invalidate every captured
+CUDA graph (replay buffers point at the old packed storage).
+
+### Workaround
+Construct the engine with quantization disabled from the start:
+`ForgeEngine.from_checkpoint(ckpt, config_name=..., quantize=None)` —
+the kwarg threads through to the auto-activation overrides and the
+auto-select never applies quantization.
+
+### Status
+WORKAROUND DOCUMENTED — proper module-swap restore not yet implemented.
+Found during the batch-decode investigation (the fp32-ieee batched int4
+kernel made batch>=2 decode 5-10x slower than bf16; see scratchpad
+2026-12-09 entry).
