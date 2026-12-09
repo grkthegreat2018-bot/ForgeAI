@@ -225,7 +225,7 @@ def test_snapkv_cold_recall_roundtrip_iso_budget_and_ordering(monkeypatch):
     assert cache.info()["recalled_tokens"] == 1
 
 
-def test_snapkv_cold_admission_without_tap_and_multi_group_skip(monkeypatch):
+def test_snapkv_cold_admission_without_tap_and_multi_group(monkeypatch):
     _cold_test_env(monkeypatch)
     length = 10
     cache = _snapkv_cold_cache(length)
@@ -237,16 +237,16 @@ def test_snapkv_cold_admission_without_tap_and_multi_group_skip(monkeypatch):
     assert cache.info()["recall_events"] == 0
     assert torch.is_tensor(cache.last_keep_positions)
 
-    # Multiple sequence-length groups are an honest fallback: compactions
-    # still happen, but that call neither recalls nor admits new cold data.
+    # Multiple sequence-length groups now keep the temporal channel:
+    # compactions admit per-layer cold rows independently.
     multi = _snapkv_cold_cache(20)
     k20, v20 = _positioned_kv(20)
     k10, v10 = _positioned_kv(10)
     out_multi = multi.compact_past_kv([(k20, v20), (k10, v10)])
     assert out_multi[0][0].shape[-2] <= multi.max_capacity
     assert out_multi[1][0].shape[-2] <= multi.max_capacity
-    assert multi.info()["cold_positions"] == 0
-    assert multi._cold_store is None
+    assert multi.info()["cold_positions"] > 0
+    assert multi._cold_store is not None
 
 
 def test_snapkv_cold_env_disable_is_bit_identical(monkeypatch):
@@ -384,3 +384,102 @@ def test_snapkv_engine_metadata_after_recall(monkeypatch):
     assert 5 in pos2.tolist()
     assert pos2.tolist() == sorted(pos2.tolist())
     assert getattr(past2[0][0], "_forge_logical_len", None) == length + 1
+def _positioned_span(start, length):
+    pos = torch.arange(start, start + length, dtype=torch.float32).view(1, 1, length, 1)
+    k = pos.expand(1, 1, length, 4).contiguous()
+    return k, k + 1000.0
+
+
+def _snapkv_multi_inputs(cache):
+    tap = _ColdPointerTap(-1)
+    cache.set_query_tap(tap, max_run=4, threshold=0.05)
+    ka, va = _positioned_span(0, 12)
+    kb, vb = _positioned_span(4, 8)
+    conv_state = {"conv": torch.zeros(2)}
+    past = [(ka, va), (ka.clone(), va.clone()), conv_state, (kb, vb), None]
+    return tap, past, conv_state
+
+
+def _snapkv_append_all(out, indices, logical):
+    appended = {}
+    for idx in indices:
+        positions = getattr(out[idx][0], "_forge_positions")
+        assert torch.is_tensor(positions)
+        appended[idx] = _append_generated(out[idx], positions, logical)
+    return appended
+
+
+def test_snapkv_multigroup_recall_independent_iso_budget_and_passthrough(monkeypatch):
+    _cold_test_env(monkeypatch)
+    length = 12
+    cache = _snapkv_cold_cache(length)
+    exact = torch.zeros(length)
+    for pos, score in [(0, 10.0), (4, 9.0), (5, 8.0), (7, 7.0), (8, 6.0)]:
+        exact[pos] = score
+    cache._prefill_importance = exact
+    tap, past, conv_state = _snapkv_multi_inputs(cache)
+
+    out1 = cache.compact_past_kv(past)
+    assert out1[2] is conv_state and out1[4] is None
+    assert out1[0][0].shape[-2] == cache.max_capacity
+    assert out1[3][0].shape[-2] == cache.max_capacity
+    pos_a = getattr(out1[0][0], "_forge_positions")
+    pos_b = getattr(out1[3][0], "_forge_positions")
+    assert torch.is_tensor(pos_a) and torch.is_tensor(pos_b)
+    assert pos_a.tolist() != pos_b.tolist()
+    assert 6 not in pos_a.tolist() and 6 not in pos_b.tolist()
+    store = cache._cold_store
+    assert store is not None
+    assert all(6 in store._layer_positions[i].tolist() for i in (0, 1, 3))
+
+    appended = _snapkv_append_all(out1, (0, 1, 3), length)
+    tap.pointer = 5                    # run is capped to max_capacity//3 == 2: positions 5,6
+    out2 = cache.compact_past_kv([
+        appended[0], appended[1], conv_state, appended[3], None])
+
+    assert out2[2] is conv_state and out2[4] is None
+    assert cache.last_keep_positions is None
+    assert cache.info()["recall_events"] == 2
+    assert cache.info()["recalled_tokens"] == 2
+    for idx in (0, 1, 3):
+        assert out2[idx][0].shape[-2] == cache.max_capacity
+        stamp = getattr(out2[idx][0], "_forge_positions")
+        assert torch.is_tensor(stamp)
+        assert stamp.tolist() == sorted(stamp.tolist())
+        assert 6 in stamp.tolist()
+        assert torch.allclose(out2[idx][0][0, 0, :, 0], stamp.float())
+        hot = set(stamp.tolist())
+        cold = set(store._layer_positions.get(idx, torch.empty(0, dtype=torch.long)).tolist())
+        assert not (hot & cold)
+
+
+def test_snapkv_multigroup_position_hot_in_b_recalls_only_group_a(monkeypatch):
+    _cold_test_env(monkeypatch)
+    length = 12
+    cache = _snapkv_cold_cache(length)
+    exact = torch.zeros(length)
+    for pos, score in [(0, 10.0), (1, 9.0), (2, 8.0), (5, 7.0), (6, 5.0)]:
+        exact[pos] = score
+    cache._prefill_importance = exact
+    tap, past, conv_state = _snapkv_multi_inputs(cache)
+
+    out1 = cache.compact_past_kv(past)
+    pos_a = getattr(out1[0][0], "_forge_positions")
+    pos_b = getattr(out1[3][0], "_forge_positions")
+    assert 6 not in pos_a.tolist()
+    assert 6 in pos_b.tolist()
+    store = cache._cold_store
+    assert all(6 in store._layer_positions[i].tolist() for i in (0, 1))
+    assert 6 not in store._layer_positions[3].tolist()
+
+    appended = _snapkv_append_all(out1, (0, 1, 3), length)
+    tap.pointer = 5
+    out2 = cache.compact_past_kv([
+        appended[0], appended[1], conv_state, appended[3], None])
+
+    assert cache.info()["recall_events"] == 1
+    assert cache.info()["recalled_tokens"] == 1
+    assert 6 in getattr(out2[0][0], "_forge_positions").tolist()
+    assert 6 in getattr(out2[3][0], "_forge_positions").tolist()
+    assert all(6 not in store._layer_positions[i].tolist() for i in (0, 1))
+    assert 6 not in store._layer_positions[3].tolist()

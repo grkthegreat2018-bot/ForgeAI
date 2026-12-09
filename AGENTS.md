@@ -2275,7 +2275,8 @@ D:\windsurf\ForgeAI\venv\Scripts\python.exe D:\windsurf\ForgeAI\scripts\bench_lo
   pointer's forward run crosses a hot-cache gap, missing positions are
   spliced before the protected tail and recompete iso-budget. Augmented
   compactions sort/stamp `_forge_positions` themselves and clear
-  `last_keep_positions`; multi-length groups skip recall/admission.
+  `last_keep_positions`; multi-length groups recall/admit independently per
+  logical-position group through the per-(layer,position) cold store.
   Opt-in
   ablations: `FORGE_KV_SPAN_FORWARD=k` (causal copy-continuation lift;
   helps copy retrieval, +0.01-0.03 KL at 5-10%) and

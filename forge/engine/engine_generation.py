@@ -1513,7 +1513,23 @@ class _GenerationMixin:
                     if (isinstance(e, tuple) and len(e) == 2
                             and torch.is_tensor(e[0])):
                         try:
-                            e[0]._forge_logical_len = logical_len
+                            # A recall-aware strategy may have stamped the
+                            # true logical survivor map itself (multi-length
+                            # groups make one global keep index meaningless).
+                            # Never let the pre-compaction arange fallback
+                            # rewind stream time below that stamped map.
+                            engine_logical_len = logical_len
+                            out_pos = getattr(e[0], "_forge_positions", None)
+                            if (torch.is_tensor(out_pos)
+                                    and out_pos.numel() == e[0].shape[-2]
+                                    and out_pos.numel()):
+                                try:
+                                    engine_logical_len = max(
+                                        engine_logical_len,
+                                        int(out_pos.max().item()) + 1)
+                                except Exception:
+                                    pass
+                            e[0]._forge_logical_len = engine_logical_len
                             pos = logical_positions.get(i)
                             if (torch.is_tensor(keep) and pos is not None
                                     and keep.numel() == e[0].shape[-2]

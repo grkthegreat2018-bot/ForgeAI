@@ -285,18 +285,30 @@ class SnapKVCache:
     def compact_past_kv(self, past_kv, **kw):
         """Compact live per-layer presents with SnapKV survivor positions.
 
-        Attention ``(k, v)`` entries are compacted with one shared survivor
-        set; hybrid conv/SSM state entries pass through by identity. Exact
-        observation-window attention is available for the first post-prefill
-        compaction when the engine activation capture is enabled.
+        Attention ``(k, v)`` entries are compacted per sequence-length and
+        survivor-position-signature group with one shared survivor set inside
+        each group; hybrid conv/SSM state
+        entries pass through by identity. Exact observation-window attention
+        is available for the first post-prefill compaction when the engine
+        activation capture is enabled.
 
-        With FORGE_KV_COLD enabled (default), a single uniform length group
-        admits evicted logical positions to a full-fidelity pinned-host cold
-        tier. When the decode-query copy pointer looks just before a cold
-        span, the missing positions are spliced into the candidate region
-        before the protected tail. The unmodified SnapKV scoring/eviction
-        then runs on that augmented cache with the same hot budget, so recall
-        is an iso-budget swap rather than extra hot memory.
+        With FORGE_KV_COLD enabled (default), every positionally trustworthy
+        length group admits its evicted logical positions to the shared
+        full-fidelity pinned-host cold tier. One copy pointer ``p`` is
+        resolved from the first confident full-attention group, and each
+        group independently splices only the forward-run positions that are
+        missing from THAT group's hot cache. A position still hot in a group
+        is therefore a strict no-op there, while the same logical position can
+        be recalled for another group's layers. The unmodified SnapKV
+        scoring/eviction then runs on each augmented cache with the same hot
+        budget, so recall is an iso-budget swap rather than extra hot memory.
+
+        Explicit `_forge_positions` are authoritative for the shared logical
+        stream clock. Unpositioned mixed-length entries are interpreted as
+        trailing windows (SWA/ring semantics). Groups with partial or
+        contradictory position metadata or conflicting logical stream clocks
+        compact normally but neither recall nor admit cold rows; conv/SSM
+        passthrough entries never block recall.
 
         This is the ForgeAI variant of KVFetch's temporal channel
         (arXiv:2610.08811), replacing the filtered low-bit tier with exact
@@ -305,7 +317,8 @@ class SnapKVCache:
         the capacity floor broke (1024/2% 0/6 -> 4/6, 2048/2% 0/6 -> 6/6);
         fair after-lookahead copy fraction 0.877 -> 0.977. LFM3 attention KV
         is approximately 22.5 KB/token across 11 attention layers in bf16,
-        so the default 1024 MB cold cap is about 46K logical tokens.
+        so the default 1024 MB cold cap is about 46K fully-cold logical
+        tokens (partial per-layer coverage costs proportionally less).
         """
         if not isinstance(past_kv, (list, tuple)):
             return past_kv
@@ -317,29 +330,63 @@ class SnapKVCache:
         if not groups:
             return past_kv
 
+        from forge.engine.kv.kv2_kv import (
+            build_cold_recall_augmentation, cold_copy_pointer,
+            estimate_logical_stream_len, logical_stream_clock_consistent,
+            resolve_logical_positions, split_logical_position_groups)
+
+        groups = split_logical_position_groups(groups)
         out = list(past_kv)
         changed = False
-        single_group = len(groups) == 1
-        cold_store = self._get_cold_store(create=single_group)
-        cold_active = cold_store is not None and single_group
-        for group_seq_len, group_entries in groups.items():
+        multi_group = len(groups) > 1
+        stream_len = estimate_logical_stream_len(groups)
+        group_positions = [
+            resolve_logical_positions(
+                entries, multi_group=multi_group, stream_len=stream_len)
+            for _group_len, entries in groups
+        ]
+        clock_consistent = logical_stream_clock_consistent(groups)
+        cold_possible = (clock_consistent
+                         and any(info[1] for info in group_positions))
+        cold_store = self._get_cold_store(create=cold_possible)
+        cold_enabled = cold_store is not None and cold_possible
+
+        shared_pointer = None
+        if (cold_enabled and self._query_tap is not None
+                and self.pointer_run > 0):
+            for group_i, (group_len, group_entries) in enumerate(groups):
+                positions, trusted, _why = group_positions[group_i]
+                if not trusted:
+                    continue
+                try:
+                    shared_pointer = cold_copy_pointer(
+                        group_entries, positions, self._query_tap,
+                        kept=self.max_capacity, recent=self.obs_window,
+                        max_run=self.pointer_run,
+                        threshold=self.pointer_threshold)
+                except Exception as e:
+                    logger.warning("SnapKV cold pointer probe skipped one "
+                                   "length group: %s", e)
+                if shared_pointer is not None:
+                    break
+
+        for group_i, (group_seq_len, group_entries) in enumerate(groups):
             if group_seq_len <= self.max_capacity:
                 continue
             entries = group_entries
-            positions = getattr(entries[0][1], "_forge_positions", None)
+            positions, positions_trusted, _pos_reason = group_positions[group_i]
             seq_len = group_seq_len
             recall_info = None
+            cold_active = cold_enabled and positions_trusted
             if cold_active:
                 try:
-                    from forge.engine.kv.kv2_kv import (
-                        build_cold_recall_augmentation, cold_logical_positions)
-                    positions = cold_logical_positions(entries, positions)
                     recall_info = build_cold_recall_augmentation(
                         entries, positions, cold_store, self._query_tap,
                         kept=self.max_capacity, recent=self.obs_window,
                         max_run=self.pointer_run,
                         threshold=self.pointer_threshold,
-                        tail=self.obs_window)
+                        tail=self.obs_window,
+                        pointer=shared_pointer)
                     if recall_info is not None:
                         entries = recall_info["entries"]
                         positions = recall_info["positions"]
@@ -348,8 +395,7 @@ class SnapKVCache:
                     logger.warning("SnapKV cold-tier recall failed; using "
                                    "unaugmented compaction: %s", e)
                     entries = group_entries
-                    positions = cold_logical_positions(
-                        entries, getattr(entries[0][1], "_forge_positions", None))
+                    positions, positions_trusted, _pos_reason = group_positions[group_i]
                     seq_len = group_seq_len
                     recall_info = None
 
@@ -408,30 +454,45 @@ class SnapKVCache:
                 keep = torch.cat([top, tail_pos])
             else:
                 keep = top
+
+            compressed_entries = []
             for layer_idx, k, v in entries:
-                out[layer_idx] = (k[:, :, keep], v[:, :, keep])
+                compressed_entries.append(
+                    (layer_idx, k[:, :, keep], v[:, :, keep]))
+
+            output_positions = None
+            if positions_trusted and torch.is_tensor(positions) and positions.numel() == seq_len:
+                output_positions = positions.index_select(0, keep.to(positions.device))
+            if recall_info is not None and output_positions is not None:
+                order = output_positions.argsort()
+                sorted_positions = output_positions.index_select(0, order)
+                reordered = []
+                for layer_idx, k_out, v_out in compressed_entries:
+                    dim = k_out.dim() - 2
+                    order_in = order.to(k_out.device)
+                    k_sorted = k_out.index_select(dim, order_in)
+                    v_sorted = v_out.index_select(dim, order_in)
+                    reordered.append((layer_idx, k_sorted, v_sorted))
+                compressed_entries = reordered
+                output_positions = sorted_positions
+                self.recall_events += 1
+                self.recalled_tokens += int(recall_info["count"])
+
+            if output_positions is not None:
+                stamped = []
+                for layer_idx, k_out, v_out in compressed_entries:
+                    k_out._forge_positions = output_positions.to(k_out.device)
+                    k_out._forge_logical_len = int(stream_len)
+                    stamped.append((layer_idx, k_out, v_out))
+                compressed_entries = stamped
+
+            for layer_idx, k_out, v_out in compressed_entries:
+                out[layer_idx] = (k_out, v_out)
 
             if cold_active:
                 try:
                     from forge.engine.kv.kv2_kv import (
                         kv_cold_cap_bytes, update_cold_after_compaction)
-                    if recall_info is not None:
-                        kept_logical = positions[keep]
-                        order = kept_logical.argsort()
-                        sorted_positions = kept_logical.index_select(0, order)
-                        reordered = {}
-                        for layer_idx, _k, _v in entries:
-                            k_out, v_out = out[layer_idx]
-                            dim = k_out.dim() - 2
-                            order_in = order.to(k_out.device)
-                            k_sorted = k_out.index_select(dim, order_in)
-                            v_sorted = v_out.index_select(dim, order_in)
-                            k_sorted._forge_positions = sorted_positions.to(k_sorted.device)
-                            reordered[layer_idx] = (k_sorted, v_sorted)
-                        for layer_idx, entry in reordered.items():
-                            out[layer_idx] = entry
-                        self.recall_events += 1
-                        self.recalled_tokens += int(recall_info["count"])
                     _added, capped = update_cold_after_compaction(
                         cold_store, entries, positions, keep,
                         (recall_info["recalled_positions"]
@@ -447,8 +508,8 @@ class SnapKVCache:
                                    "continuing without it: %s", e)
 
             self.evictions += 1
-            self.last_keep_positions = (None if recall_info is not None
-                                        and cold_active else keep)
+            self.last_keep_positions = (None if multi_group
+                                        or recall_info is not None else keep)
             if used_replay:
                 self.stage2_compactions += 1
             changed = True

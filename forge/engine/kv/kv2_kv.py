@@ -387,26 +387,30 @@ class KVColdTierStore:
     """Full-fidelity pinned-host cold tier for live KV compaction.
 
     This is the ForgeAI variant of KVFetch's temporal recall channel
-    (arXiv:2610.08811): instead of KVFetch's filtered low-bit tier, every
-    evicted logical position keeps exact full-fidelity K/V tensors on pinned
-    host memory, indexed by logical stream position. The copy pointer can
-    therefore splice an evicted passkey span back into the candidate region
-    and let the unmodified scorer decide whether it deserves a hot slot.
-
-    Probe evidence (.devin/recall_patch.py, 32-char passkey needle,
-    lookahead 16, LFM3): hot-only pointer F32 23/36 exact hits, with recall
-    34/36; the capacity floor broke (1024/2% 0/6 -> 4/6, 2048/2% 0/6 ->
-    6/6); fair after-lookahead copy fraction 0.877 -> 0.977.
+    (arXiv:2610.08811): instead of KVFetch's filtered low-bit tier, evicted
+    K/V rows keep exact full-fidelity tensors on pinned host memory. Storage
+    is per ``(layer, logical stream position)`` pair, not per global position:
+    full-attention and trailing-window/SWA length groups may evict different
+    spans, and a position can be cold for one layer set while still hot in
+    another. ``positions`` remains the union view for introspection; byte
+    accounting is always the sum of resident per-layer rows.
 
     Memory math: LFM3 attention KV is about 22.5 KB/token across its 11
-    attention layers in bf16, so the default 1024 MB cap is approximately
-    46K logical tokens. Positions are deduplicated by construction: a
-    logical token is either hot or cold at any time.
+    attention layers in bf16 when every layer has that position cold, so the
+    default 1024 MB cap is approximately 46K logical tokens. Partial coverage
+    (for example a position cold only in the full-attention group) costs only
+    the rows actually resident. A repeated admission of an already-cold
+    ``(layer, position)`` pair is a no-op and cannot double-count cap bytes.
     """
 
     def __init__(self):
+        # Union of logical positions cold in at least one layer. Kept as a
+        # tensor for the original public introspection contract (info() and
+        # tests); authoritative membership lives in _layer_positions.
         self.positions = torch.empty(0, dtype=torch.long)
         self.kv: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._layer_positions: dict[int, torch.Tensor] = {}
+        self._position_refs: dict[int, int] = {}
         self.nbytes = 0
         self._pending_devices = set()
 
@@ -426,15 +430,20 @@ class KVColdTierStore:
         for dev in devices:
             torch.cuda.synchronize(dev)
 
+    def _refresh_positions(self):
+        if self._position_refs:
+            self.positions = torch.tensor(sorted(self._position_refs),
+                                          dtype=torch.long)
+        else:
+            self.positions = torch.empty(0, dtype=torch.long)
+
     def _recompute_bytes(self):
-        n = int(self.positions.numel())
-        if n == 0 or not self.kv:
-            self.nbytes = 0
-            return
-        per_slot = 0
-        for k, v in self.kv.values():
-            per_slot += _cold_slot_bytes(k) + _cold_slot_bytes(v)
-        self.nbytes = per_slot * n
+        total = 0
+        empty = torch.empty(0, dtype=torch.long)
+        for idx, (k, v) in self.kv.items():
+            n = int(self._layer_positions.get(idx, empty).numel())
+            total += (_cold_slot_bytes(k) + _cold_slot_bytes(v)) * n
+        self.nbytes = int(total)
 
     def _cat_layer(self, old, incoming):
         dim = incoming.dim() - 2
@@ -463,11 +472,16 @@ class KVColdTierStore:
     def admit(self, entries, positions, slot_indices, cap_bytes: int):
         """Admit evicted logical slots. Returns ``(n_admitted, capped)``.
 
-        Admission stops at the first position that would exceed
-        ``cap_bytes``; earlier positions in the same eviction batch are still
-        stored, while positions that do not fit are permanently gone. Positions
-        already present are skipped, so recalled-but-re-evicted positions do
-        not pay a second admission charge.
+        ``entries`` are the layers of ONE length group, so ``positions`` and
+        ``slot_indices`` are shared within that group. Admission is atomic at
+        logical-position granularity for the group: either every missing
+        layer row needed to reconstruct that position in this group fits under
+        the cap, or that position (and all later positions in the eviction
+        batch) is not admitted. Rows already cold in a layer cost zero and are
+        skipped independently, so a recalled-then-re-evicted position does not
+        pay a second charge. The per-layer structure also lets a second length
+        group admit the same logical position for ITS layers without treating
+        the position metadata as a second copy.
         """
         if not entries or slot_indices is None or slot_indices.numel() == 0:
             return 0, False
@@ -475,89 +489,136 @@ class KVColdTierStore:
         slot_indices = slot_indices.to(device=positions.device, dtype=torch.long)
         evict_pos = positions.index_select(0, slot_indices).detach().to(
             "cpu", copy=True).long()
-        seen = {int(p) for p in self.positions.tolist()}
-        fresh_rows = []
-        fresh_positions = []
+        layer_ids = [int(idx) for idx, _k, _v in entries]
+        entry_map = {int(idx): (k, v) for idx, k, v in entries}
+        per_layer_bytes = {
+            idx: _cold_slot_bytes(k) + _cold_slot_bytes(v)
+            for idx, (k, v) in entry_map.items()
+        }
+        existing = {}
+        for idx in layer_ids:
+            lp = self._layer_positions.get(idx)
+            existing[idx] = ({int(p) for p in lp.tolist()}
+                             if lp is not None else set())
+
+        # Deduplicate repeated logical positions inside the eviction batch,
+        # preserving eviction order. Then compute exactly which layer rows
+        # each position still needs; fully present positions are free no-ops.
+        batch = []
+        seen_batch = set()
         for row, logical in enumerate(evict_pos.tolist()):
             logical = int(logical)
-            if logical in seen:
+            if logical in seen_batch:
                 continue
-            seen.add(logical)
-            fresh_rows.append(row)
-            fresh_positions.append(logical)
-        if not fresh_rows:
+            seen_batch.add(logical)
+            missing = [idx for idx in layer_ids
+                       if logical not in existing[idx]]
+            if not missing:
+                continue
+            cost = sum(per_layer_bytes[idx] for idx in missing)
+            batch.append((row, logical, missing, int(cost)))
+        if not batch:
             return 0, False
 
-        layer_ids = [int(idx) for idx, _k, _v in entries]
-        if self.positions.numel() or self.kv:
-            if set(self.kv) != set(layer_ids):
-                raise ValueError("cold-tier layer set changed")
-            n_cold = int(self.positions.numel())
-            for idx in layer_ids:
-                ck, cv = self.kv[idx]
-                if ck.shape[ck.dim() - 2] != n_cold or cv.shape[cv.dim() - 2] != n_cold:
-                    raise ValueError("cold-tier layer length mismatch")
-
-        per_slot = sum(_cold_slot_bytes(k) + _cold_slot_bytes(v)
-                       for _idx, k, v in entries)
         cap_bytes = max(0, int(cap_bytes))
-        if per_slot > 0:
-            remaining = max(0, cap_bytes - self.nbytes)
-            allowed = min(len(fresh_rows), remaining // per_slot)
-        else:
-            allowed = len(fresh_rows)
-        capped = allowed < len(fresh_rows)
-        if capped:
-            fresh_rows = fresh_rows[:allowed]
-            fresh_positions = fresh_positions[:allowed]
-        if not fresh_rows:
+        remaining = max(0, cap_bytes - int(self.nbytes))
+        chosen = []
+        for item in batch:
+            _row, _logical, _missing, cost = item
+            if cost > remaining:
+                break
+            chosen.append(item)
+            remaining -= cost
+        capped = len(chosen) < len(batch)
+        if not chosen:
             return 0, True
 
-        rows_cpu = torch.tensor(fresh_rows, dtype=torch.long)
-        new_positions = torch.cat([
-            self.positions,
-            torch.tensor(fresh_positions, dtype=torch.long),
-        ])
-        newkv = {}
-        for idx, k, v in entries:
+        by_layer = {idx: [] for idx in layer_ids}
+        for row, logical, missing, _cost in chosen:
+            for idx in missing:
+                by_layer[idx].append((row, logical))
+
+        # Build every updated layer before mutating the store. A shape error
+        # therefore leaves the previous cold tier intact.
+        updates = {}
+        for idx, rows_logical in by_layer.items():
+            if not rows_logical:
+                continue
+            k, v = entry_map[idx]
+            rows_cpu = torch.tensor([r for r, _p in rows_logical],
+                                    dtype=torch.long)
             sel = slot_indices.index_select(0, rows_cpu.to(slot_indices.device))
             sel = sel.to(k.device)
             kin = k.index_select(k.dim() - 2, sel)
             vin = v.index_select(v.dim() - 2, sel.to(v.device))
-            old = self.kv.get(int(idx))
+            old = self.kv.get(idx)
             oldk, oldv = old if old is not None else (None, None)
-            newkv[int(idx)] = (self._cat_layer(oldk, kin),
-                               self._cat_layer(oldv, vin))
-        self.positions = new_positions
-        self.kv = newkv
+            newk = self._cat_layer(oldk, kin)
+            newv = self._cat_layer(oldv, vin)
+            oldpos = self._layer_positions.get(
+                idx, torch.empty(0, dtype=torch.long))
+            addpos = torch.tensor([p for _r, p in rows_logical],
+                                  dtype=torch.long)
+            newpos = torch.cat([oldpos, addpos])
+            updates[idx] = (newk, newv, newpos,
+                            [int(p) for _r, p in rows_logical])
+
+        for idx, (newk, newv, newpos, added) in updates.items():
+            self.kv[idx] = (newk, newv)
+            self._layer_positions[idx] = newpos
+            for logical in added:
+                self._position_refs[logical] = (
+                    self._position_refs.get(logical, 0) + 1)
+        self._refresh_positions()
         self._recompute_bytes()
-        return len(fresh_rows), capped
+        return len(chosen), capped
 
     def gather(self, want_positions, layer_ids):
-        """Copy cold K/V slices for logical ``want_positions`` (no removal)."""
+        """Copy cold K/V slices for logical ``want_positions`` (no removal).
+
+        A position is recallable for a length group only when EVERY layer in
+        that group has a row for it. The returned per-layer slices are aligned
+        to the same ascending logical-position vector. Positions still hot in
+        the caller's group must be filtered out before calling this; gather
+        itself is layer-local and therefore never fabricates rows for a group
+        whose layers never evicted that position.
+        """
         self._sync_pending()
-        if self.positions.numel() == 0 or not self.kv:
-            return None
         want = torch.as_tensor(want_positions).detach().to("cpu").long()
         if want.numel() == 0:
             return None
-        mask = torch.isin(self.positions, want)
-        sel = mask.nonzero(as_tuple=True)[0]
-        if sel.numel() == 0:
-            return None
+        want = torch.unique(want)
         layer_ids = [int(i) for i in layer_ids]
-        if set(self.kv) != set(layer_ids):
+        if not layer_ids:
             return None
-        n_cold = int(self.positions.numel())
+
+        common = None
+        for idx in layer_ids:
+            lp = self._layer_positions.get(idx)
+            if lp is None or idx not in self.kv:
+                return None
+            hit = lp[torch.isin(lp, want)]
+            if common is None:
+                common = hit
+            else:
+                common = common[torch.isin(common, hit)]
+            if common.numel() == 0:
+                return None
+        common = common.sort().values
+
         out = {}
         for idx in layer_ids:
+            lp = self._layer_positions[idx]
             ck, cv = self.kv[idx]
-            if (ck.shape[ck.dim() - 2] != n_cold
-                    or cv.shape[cv.dim() - 2] != n_cold):
+            if (ck.shape[ck.dim() - 2] != lp.numel()
+                    or cv.shape[cv.dim() - 2] != lp.numel()):
                 return None
+            row_of = {int(p): row for row, p in enumerate(lp.tolist())}
+            sel = torch.tensor([row_of[int(p)] for p in common],
+                               dtype=torch.long)
             out[idx] = (ck.index_select(ck.dim() - 2, sel),
                         cv.index_select(cv.dim() - 2, sel))
-        return self.positions.index_select(0, sel).clone(), out
+        return common.clone(), out
 
     def _reindex_layer(self, tensor, keep_idx):
         dim = tensor.dim() - 2
@@ -569,26 +630,58 @@ class KVColdTierStore:
         out.copy_(tensor.index_select(dim, keep_idx))
         return out
 
-    def remove(self, positions):
-        """Remove logical positions known to be hot again."""
+    def remove(self, positions, layer_ids=None):
+        """Remove logical positions known to be hot again.
+
+        ``layer_ids`` scopes removal to the length group that actually made
+        the positions hot. This is essential when two groups recall the same
+        logical position in one compaction: each call removes only its own
+        layers' rows, so disjoint layer sets cannot double-free or prematurely
+        erase the other group's cold copy. Omitting ``layer_ids`` retains the
+        original remove-from-all-layers behavior for direct store users.
+        """
         self._sync_pending()
-        if self.positions.numel() == 0 or positions is None:
+        if positions is None:
             return
         pos = torch.as_tensor(positions).detach().to("cpu").long()
         if pos.numel() == 0:
             return
-        gone = torch.isin(self.positions, pos)
-        if not bool(gone.any()):
-            return
-        keep_idx = (~gone).nonzero(as_tuple=True)[0]
-        new_positions = self.positions.index_select(0, keep_idx).clone()
-        newkv = {}
-        for idx, (ck, cv) in self.kv.items():
-            newkv[idx] = (self._reindex_layer(ck, keep_idx),
-                          self._reindex_layer(cv, keep_idx))
-        self.positions = new_positions
-        self.kv = newkv
-        self._recompute_bytes()
+        if layer_ids is None:
+            ids = sorted(self.kv)
+        else:
+            ids = list(dict.fromkeys(int(i) for i in layer_ids))
+        changed = False
+        for idx in ids:
+            lp = self._layer_positions.get(idx)
+            if lp is None or idx not in self.kv or lp.numel() == 0:
+                continue
+            gone = torch.isin(lp, pos)
+            if not bool(gone.any()):
+                continue
+            gone_idx = gone.nonzero(as_tuple=True)[0]
+            keep_idx = (~gone).nonzero(as_tuple=True)[0]
+            removed = lp.index_select(0, gone_idx)
+            ck, cv = self.kv[idx]
+            newk = self._reindex_layer(ck, keep_idx)
+            newv = self._reindex_layer(cv, keep_idx)
+            newlp = lp.index_select(0, keep_idx).clone()
+            if newlp.numel():
+                self.kv[idx] = (newk, newv)
+                self._layer_positions[idx] = newlp
+            else:
+                del self.kv[idx]
+                del self._layer_positions[idx]
+            for logical in removed.tolist():
+                logical = int(logical)
+                refs = self._position_refs.get(logical, 0) - 1
+                if refs > 0:
+                    self._position_refs[logical] = refs
+                else:
+                    self._position_refs.pop(logical, None)
+            changed = True
+        if changed:
+            self._refresh_positions()
+            self._recompute_bytes()
 
 
 def cold_logical_positions(entries, positions=None):
@@ -596,21 +689,172 @@ def cold_logical_positions(entries, positions=None):
     first = entries[0][1]
     seq_len = int(first.shape[-2])
     if torch.is_tensor(positions) and positions.numel() == seq_len:
-        return positions.to(device=first.device).long()
+        return positions.to(device=first.device).long().view(-1)
     return torch.arange(seq_len, device=first.device)
 
 
-def build_cold_recall_augmentation(entries, positions, store, query_tap, *,
-                                   kept, recent, max_run, threshold, tail):
-    """Build the cold-recalled candidate-region augmentation, or None.
+def _valid_entry_positions(k: torch.Tensor, seq_len: int):
+    pos = getattr(k, "_forge_positions", None)
+    if torch.is_tensor(pos) and pos.numel() == int(seq_len):
+        return pos.detach().view(-1)
+    return None
 
-    The pointer calculation deliberately goes through
-    ``pointer_prefetch_scores`` on a zero score vector so sinks, recency,
-    threshold, and the ``kept // 3`` run cap remain exactly the production
-    prefetch rules. Only positions missing from the hot cache are gathered;
-    the store is not mutated here, so a failed compaction cannot lose data.
+
+def _positions_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
+    try:
+        if a.device == b.device:
+            return bool(torch.equal(a.long(), b.long()))
+        return bool(torch.equal(a.detach().cpu().long(),
+                                b.detach().cpu().long()))
+    except Exception:
+        return False
+
+
+def estimate_logical_stream_len(groups) -> int:
+    """Best upper bound for logical stream time across length groups.
+
+    Explicit survivor positions and `_forge_logical_len` are authoritative.
+    Physical lengths are only lower-bound candidates; they cover the initial
+    prefill case where no tensor has metadata yet. The maximum is the shared
+    stream clock: a trailing SWA/ring group is physically shorter but still
+    ends at the same logical time as the full-attention group.
     """
-    if store is None or query_tap is None or int(max_run) <= 0 or not entries:
+    upper = 0
+    iterable = groups.items() if hasattr(groups, "items") else groups
+    for seq_len, entries in iterable:
+        upper = max(upper, int(seq_len))
+        for _idx, k, _v in entries:
+            pos = _valid_entry_positions(k, int(seq_len))
+            if pos is not None and pos.numel():
+                try:
+                    upper = max(upper, int(pos.max().item()) + 1)
+                except Exception:
+                    pass
+            try:
+                logical = int(getattr(k, "_forge_logical_len", 0))
+            except (TypeError, ValueError):
+                logical = 0
+            upper = max(upper, logical)
+    return upper
+
+
+
+def logical_stream_clock_consistent(groups) -> bool:
+    """True when explicit logical-time metadata agrees across groups.
+
+    Missing metadata is not evidence either way (initial prefill tensors have
+    none), but two different `_forge_logical_len` values mean the length
+    groups do not provably share one logical stream clock. Cross-group recall
+    is then honestly disabled rather than mixing incompatible position spaces.
+    Conv/SSM passthrough entries never reach this function and cannot block it.
+    """
+    seen = set()
+    iterable = groups.items() if hasattr(groups, "items") else groups
+    for _seq_len, entries in iterable:
+        for _idx, k, _v in entries:
+            try:
+                logical = getattr(k, "_forge_logical_len", None)
+                if logical is not None:
+                    seen.add(int(logical))
+            except (TypeError, ValueError):
+                return False
+    return len(seen) <= 1
+
+
+def split_logical_position_groups(length_groups):
+    """Split physical length groups by exact survivor-position signature.
+
+    Physical length alone is not a safe grouping key after asymmetric recall:
+    a full-attention group and a trailing-window group can both have exactly
+    the hot budget length while covering different logical positions. When
+    every entry carries positions, exact signatures split those incompatible
+    survivor maps; missing/partial metadata keeps the legacy physical group
+    together and is handled as an honest no-cold fallback below.
+    """
+    out = []
+    for seq_len, entries in length_groups.items():
+        if len(entries) < 2:
+            out.append((int(seq_len), entries))
+            continue
+        positions = [_valid_entry_positions(k, int(seq_len))
+                     for _idx, k, _v in entries]
+        if not all(pos is not None for pos in positions):
+            out.append((int(seq_len), entries))
+            continue
+        first = positions[0]
+        if all(_positions_equal(first, pos) for pos in positions[1:]):
+            out.append((int(seq_len), entries))
+            continue
+        subgroups = {}
+        for entry, pos in zip(entries, positions):
+            key = tuple(int(p) for p in pos.detach().cpu().long().tolist())
+            subgroups.setdefault(key, []).append(entry)
+        if len(subgroups) == 1:
+            out.append((int(seq_len), entries))
+        else:
+            for subgroup in subgroups.values():
+                out.append((int(seq_len), subgroup))
+    return out
+
+
+def resolve_logical_positions(entries, *, multi_group: bool,
+                              stream_len: int | None):
+    """Resolve one length group's logical positions for cold-tier use.
+
+    Returns ``(positions, trusted, reason)``. Explicit `_forge_positions`
+    must be present and identical on every layer in the shared-survivor
+    group; partial or contradictory metadata is incompatible with recall.
+
+    Unpositioned mixed-length entries use trailing-window semantics: the
+    group is interpreted as the last ``L`` positions of the shared stream.
+    That is the only mixed-length attention family produced by the in-tree
+    SWA/ring-cache design. Sparse compacted caches made by this codebase
+    always carry explicit positions, so a foreign cache that instead holds a
+    prefix or an arbitrary subset MUST stamp `_forge_positions`; otherwise it
+    is indistinguishable from a trailing window and is outside the recall
+    contract. Single-group dense caches keep the legacy arange fallback.
+    The functional seam is also single-stream: `_forge_positions` is 1-D, so
+    independent per-row positions in continuous batching cannot represent one
+    shared clock and remain outside the recall contract.
+    """
+    first = entries[0][1]
+    seq_len = int(first.shape[-2])
+    found = []
+    for _idx, k, _v in entries:
+        pos = _valid_entry_positions(k, seq_len)
+        if pos is not None:
+            found.append(pos)
+    if len(found) == len(entries) and found:
+        first_pos = found[0].to(device=first.device).long()
+        if all(_positions_equal(first_pos, pos) for pos in found[1:]):
+            return first_pos, True, "explicit"
+        return first_pos, False, "mismatched _forge_positions"
+    if found:
+        return found[0].to(device=first.device).long(), False, \
+            "partial _forge_positions"
+
+    if multi_group:
+        if stream_len is not None and int(stream_len) >= seq_len:
+            start = int(stream_len) - seq_len
+            return torch.arange(start, start + seq_len,
+                                device=first.device), True, "suffix-inferred"
+        return torch.arange(seq_len, device=first.device), False, \
+            "unknown shared stream time"
+
+    try:
+        logical_len = int(getattr(first, "_forge_logical_len", seq_len))
+    except (TypeError, ValueError):
+        logical_len = seq_len
+    if logical_len == seq_len:
+        return torch.arange(seq_len, device=first.device), True, "dense"
+    return torch.arange(seq_len, device=first.device), False, \
+        "compacted positions missing"
+
+
+def cold_copy_pointer(entries, positions, query_tap, *, kept, recent,
+                      max_run, threshold):
+    """Resolve the copy pointer for one trusted logical-position group."""
+    if not entries or query_tap is None or int(max_run) <= 0:
         return None
     pos = cold_logical_positions(entries, positions)
     attention = query_tap.newest_attention(entries, pos)
@@ -618,6 +862,34 @@ def build_cold_recall_augmentation(entries, positions, store, query_tap, *,
     _boosted, pointer = pointer_prefetch_scores(
         probe, pos, attention, kept=kept, recent=recent,
         max_run=max_run, threshold=threshold)
+    return pointer
+
+
+_COLD_POINTER_AUTO = object()
+
+
+def build_cold_recall_augmentation(entries, positions, store, query_tap, *,
+                                   kept, recent, max_run, threshold, tail,
+                                   pointer=_COLD_POINTER_AUTO):
+    """Build the cold-recalled candidate-region augmentation, or None.
+
+    The pointer calculation deliberately goes through
+    ``pointer_prefetch_scores`` on a zero score vector so sinks, recency,
+    threshold, and the ``kept // 3`` run cap remain exactly the production
+    prefetch rules. Multi-group compactions pass one shared logical ``pointer``
+    resolved from a full-attention group; the legacy single-group path leaves
+    the default auto probe. Only positions missing from THIS group's hot cache
+    are gathered, so a position still hot in another length group is a strict
+    no-op there. The store is not mutated here, so a failed compaction cannot
+    lose data.
+    """
+    if store is None or query_tap is None or int(max_run) <= 0 or not entries:
+        return None
+    pos = cold_logical_positions(entries, positions)
+    if pointer is _COLD_POINTER_AUTO:
+        pointer = cold_copy_pointer(
+            entries, pos, query_tap, kept=kept, recent=recent,
+            max_run=max_run, threshold=threshold)
     if pointer is None:
         return None
     run = min(int(max_run), max(1, int(kept) // 3))
@@ -662,20 +934,22 @@ def update_cold_after_compaction(store, entries, positions, keep,
                                  recalled_positions, cap_bytes: int):
     """Post-compaction cold-tier transaction.
 
-    Recalled positions that survived the iso-budget keep set are now hot and
-    are removed from cold. Everything the keep set did not select is offered
-    for admission; positions already cold (recalled but immediately evicted
-    again) dedupe naturally and do not consume new cap bytes.
+    Recalled positions that survived the iso-budget keep set are now hot in
+    THIS group's layers and are removed only from those layers. Everything
+    the keep set did not select is offered for admission; positions already
+    cold in a layer (recalled but immediately evicted again, or overlapping
+    another group's recall) dedupe naturally and do not consume new cap bytes.
     """
     if store is None or not entries or positions is None:
         return 0, False
     keep = keep.to(device=positions.device, dtype=torch.long)
+    layer_ids = [int(idx) for idx, _k, _v in entries]
     if torch.is_tensor(recalled_positions) and recalled_positions.numel():
         recalled = recalled_positions.to(device=positions.device).long()
         kept_logical = positions.index_select(0, keep)
         drop = recalled[torch.isin(recalled, kept_logical)]
         if drop.numel():
-            store.remove(drop)
+            store.remove(drop, layer_ids=layer_ids)
     evict_mask = torch.ones(positions.numel(), dtype=torch.bool,
                             device=positions.device)
     if keep.numel():
@@ -1413,17 +1687,22 @@ class KVSquaredKVCache:
 
         Only attention-layer ``(k, v)`` tuples are touched; hybrid conv/SSM
         state entries pass through by identity. Entries are grouped by
-        sequence length (normally one group). Within each group, KeyDiff
-        proxies select the reconstruction queries from layer-averaged scores,
-        activation replay — when valid for every layer in the group — scores
-        cache positions, and one shared keep set slices every layer.
+        sequence length, then split further by exact survivor-position
+        signature (SWA/ring layers may trail full-attention layers even at
+        the same physical length). Within each group one shared keep set
+        slices every layer. Cold-tier
+        recall is independent per length group but uses one logical copy
+        pointer: the first confident full-attention group resolves ``p``, and
+        every positionally trustworthy group splices exactly its own missing
+        cold rows from the same forward run before iso-budget eviction.
 
-        With FORGE_KV_COLD enabled (default), a single uniform length group
-        also admits evicted positions to the full-fidelity pinned-host cold
-        tier. The copy pointer may splice missing positions from its forward
-        run back before the protected tail; compression then targets the same
-        hot budget on the augmented input (an iso-budget swap), and survivors
-        are re-sorted by logical position.
+        Cross-group correctness depends on a shared logical stream clock.
+        Explicit `_forge_positions` are the authoritative representation;
+        unpositioned mixed-length groups are interpreted as trailing windows
+        (the in-tree SWA/ring semantics). Groups with partial or contradictory
+        position metadata, or with conflicting logical stream clocks, remain an
+        honest fallback: they compact, but they neither recall nor admit cold rows. Conv/SSM/non-KV entries never
+        participate and never block attention-entry recall.
 
         This is the ForgeAI variant of KVFetch's temporal channel
         (arXiv:2610.08811), replacing the filtered low-bit tier with exact
@@ -1432,7 +1711,8 @@ class KVSquaredKVCache:
         the capacity floor broke (1024/2% 0/6 -> 4/6, 2048/2% 0/6 -> 6/6);
         fair after-lookahead copy fraction 0.877 -> 0.977. LFM3 attention KV
         is approximately 22.5 KB/token across 11 attention layers in bf16,
-        so the default 1024 MB cold cap is about 46K logical tokens.
+        so the default 1024 MB cold cap is about 46K fully-cold logical
+        tokens (partial per-layer coverage costs proportionally less).
         """
         if not isinstance(past_kv, (list, tuple)):
             return past_kv
@@ -1443,28 +1723,59 @@ class KVSquaredKVCache:
                 groups.setdefault(k.shape[-2], []).append((layer_idx, k, v))
         if not groups:
             return past_kv
+        groups = split_logical_position_groups(groups)
 
         out = list(past_kv)
         changed = False
-        single_group = len(groups) == 1
-        cold_store = self._get_cold_store(create=single_group)
-        cold_active = cold_store is not None and single_group
-        for group_seq_len, group_entries in groups.items():
+        multi_group = len(groups) > 1
+        stream_len = estimate_logical_stream_len(groups)
+        group_positions = [
+            resolve_logical_positions(
+                entries, multi_group=multi_group, stream_len=stream_len)
+            for _group_len, entries in groups
+        ]
+        clock_consistent = logical_stream_clock_consistent(groups)
+        cold_possible = (clock_consistent
+                         and any(info[1] for info in group_positions))
+        cold_store = self._get_cold_store(create=cold_possible)
+        cold_enabled = cold_store is not None and cold_possible
+
+        shared_pointer = None
+        if (cold_enabled and self._query_tap is not None
+                and self.pointer_run > 0):
+            for group_i, (group_len, group_entries) in enumerate(groups):
+                positions, trusted, _why = group_positions[group_i]
+                if not trusted:
+                    continue
+                try:
+                    shared_pointer = cold_copy_pointer(
+                        group_entries, positions, self._query_tap,
+                        kept=self.budget, recent=self.obs_window,
+                        max_run=self.pointer_run,
+                        threshold=self.pointer_threshold)
+                except Exception as e:
+                    logger.warning("KV2 cold pointer probe skipped one "
+                                   "length group: %s", e)
+                if shared_pointer is not None:
+                    break
+
+        for group_i, (group_seq_len, group_entries) in enumerate(groups):
             if group_seq_len <= self.budget:
                 continue
             entries = group_entries
-            positions = getattr(entries[0][1], "_forge_positions", None)
+            positions, positions_trusted, _pos_reason = group_positions[group_i]
             seq_len = group_seq_len
             recall_info = None
+            cold_active = cold_enabled and positions_trusted
             if cold_active:
                 try:
-                    positions = cold_logical_positions(entries, positions)
                     recall_info = build_cold_recall_augmentation(
                         entries, positions, cold_store, self._query_tap,
                         kept=self.budget, recent=self.obs_window,
                         max_run=self.pointer_run,
                         threshold=self.pointer_threshold,
-                        tail=self.obs_window)
+                        tail=self.obs_window,
+                        pointer=shared_pointer)
                     if recall_info is not None:
                         entries = recall_info["entries"]
                         positions = recall_info["positions"]
@@ -1473,8 +1784,7 @@ class KVSquaredKVCache:
                     logger.warning("KV2 cold-tier recall failed; using "
                                    "unaugmented compaction: %s", e)
                     entries = group_entries
-                    positions = cold_logical_positions(
-                        entries, getattr(entries[0][1], "_forge_positions", None))
+                    positions, positions_trusted, _pos_reason = group_positions[group_i]
                     seq_len = group_seq_len
                     recall_info = None
 
@@ -1525,23 +1835,34 @@ class KVSquaredKVCache:
                 # activation/replay closures at the end of the compaction.
                 self._prefill_importance = final_scores.detach().cpu().clone()
 
+            output_positions = None
+            if positions_trusted and torch.is_tensor(positions) and positions.numel() == seq_len:
+                output_positions = positions.index_select(0, keep.to(positions.device))
+            if recall_info is not None and output_positions is not None:
+                order = output_positions.argsort()
+                sorted_positions = output_positions.index_select(0, order)
+                reordered = []
+                for layer_idx, k_out, v_out in compressed:
+                    dim = k_out.dim() - 2
+                    order_in = order.to(k_out.device)
+                    k_sorted = k_out.index_select(dim, order_in)
+                    v_sorted = v_out.index_select(dim, order_in)
+                    reordered.append((layer_idx, k_sorted, v_sorted))
+                compressed = reordered
+                output_positions = sorted_positions
+                self.recall_events += 1
+                self.recalled_tokens += int(recall_info["count"])
+
+            if output_positions is not None:
+                stamped = []
+                for layer_idx, k_out, v_out in compressed:
+                    k_out._forge_positions = output_positions.to(k_out.device)
+                    k_out._forge_logical_len = int(stream_len)
+                    stamped.append((layer_idx, k_out, v_out))
+                compressed = stamped
+
             if cold_active:
                 try:
-                    if recall_info is not None:
-                        kept_logical = positions[keep]
-                        order = kept_logical.argsort()
-                        sorted_positions = kept_logical.index_select(0, order)
-                        reordered = []
-                        for layer_idx, k_out, v_out in compressed:
-                            dim = k_out.dim() - 2
-                            order_in = order.to(k_out.device)
-                            k_sorted = k_out.index_select(dim, order_in)
-                            v_sorted = v_out.index_select(dim, order_in)
-                            k_sorted._forge_positions = sorted_positions.to(k_sorted.device)
-                            reordered.append((layer_idx, k_sorted, v_sorted))
-                        compressed = reordered
-                        self.recall_events += 1
-                        self.recalled_tokens += int(recall_info["count"])
                     _added, capped = update_cold_after_compaction(
                         cold_store, entries, positions, keep,
                         (recall_info["recalled_positions"]
@@ -1559,8 +1880,8 @@ class KVSquaredKVCache:
             for layer_idx, k_out, v_out in compressed:
                 out[layer_idx] = (k_out, v_out)
             self.evictions += 1
-            self.last_keep_positions = (None if recall_info is not None
-                                        and cold_active else keep)
+            self.last_keep_positions = (None if multi_group
+                                        or recall_info is not None else keep)
             if used_replay:
                 self.stage2_compactions += 1
             changed = True

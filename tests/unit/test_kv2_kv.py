@@ -1236,7 +1236,7 @@ def test_kv2_cold_recall_roundtrip_iso_budget_and_ordering(monkeypatch):
     assert cache.info()["recalled_tokens"] == 1
 
 
-def test_kv2_cold_admission_without_tap_and_multi_group_skip(monkeypatch):
+def test_kv2_cold_admission_without_tap_and_multi_group(monkeypatch):
     _cold_test_env(monkeypatch)
     length = 14
     cache = _kv2_cold_cache(length)
@@ -1248,16 +1248,16 @@ def test_kv2_cold_admission_without_tap_and_multi_group_skip(monkeypatch):
     assert cache.info()["recall_events"] == 0
     assert torch.is_tensor(cache.last_keep_positions)
 
-    # Multiple sequence-length groups are an honest fallback: compactions
-    # still happen, but that call neither recalls nor admits new cold data.
+    # Multiple sequence-length groups now keep the temporal channel:
+    # compactions admit per-layer cold rows independently.
     multi = _kv2_cold_cache(20)
     k20, v20 = _positioned_kv(20)
     k10, v10 = _positioned_kv(10)
     out_multi = multi.compact_past_kv([(k20, v20), (k10, v10)])
     assert out_multi[0][0].shape[-2] <= multi.budget
     assert out_multi[1][0].shape[-2] <= multi.budget
-    assert multi.info()["cold_positions"] == 0
-    assert multi._cold_store is None
+    assert multi.info()["cold_positions"] > 0
+    assert multi._cold_store is not None
 
 
 def test_kv2_cold_env_disable_is_bit_identical(monkeypatch):
@@ -1360,3 +1360,172 @@ def test_kv2_clear_drops_cold_store_and_recall_finds_nothing(monkeypatch):
     cache.compact_past_kv([nxt])
     assert cache.info()["recall_events"] == 0
     assert torch.is_tensor(cache.last_keep_positions)
+def _positioned_span(start, length):
+    pos = torch.arange(start, start + length, dtype=torch.float32).view(1, 1, length, 1)
+    k = pos.expand(1, 1, length, 4).contiguous()
+    return k, k + 1000.0
+
+
+def _kv2_multi_inputs(cache):
+    tap = _ColdPointerTap(-1)
+    cache.set_query_tap(tap, max_run=4, threshold=0.05)
+    ka, va = _positioned_span(0, 16)
+    kb, vb = _positioned_span(6, 10)
+    conv_state = {"conv": torch.zeros(2)}
+    past = [(ka, va), (ka.clone(), va.clone()), conv_state, (kb, vb), None]
+    return tap, past, conv_state
+
+
+def _kv2_append_all(out, indices, logical):
+    appended = {}
+    for idx in indices:
+        positions = getattr(out[idx][0], "_forge_positions")
+        assert torch.is_tensor(positions)
+        appended[idx] = _append_generated(out[idx], positions, logical)
+    return appended
+
+
+def test_kv2_multigroup_recall_independent_iso_budget_and_passthrough(monkeypatch):
+    _cold_test_env(monkeypatch)
+    length = 16
+    cache = _kv2_cold_cache(length)
+    exact = torch.zeros(length)
+    for pos, score in [(0, 10.0), (6, 10.0), (7, 10.0),
+                       (9, 10.0), (10, 10.0), (11, 10.0), (12, 5.0)]:
+        exact[pos] = score
+    cache._prefill_importance = exact
+    tap, past, conv_state = _kv2_multi_inputs(cache)
+
+    out1 = cache.compact_past_kv(past)
+    assert out1[2] is conv_state and out1[4] is None
+    assert out1[0][0].shape[-2] == cache.budget
+    assert out1[3][0].shape[-2] == cache.budget
+    pos_a = getattr(out1[0][0], "_forge_positions")
+    pos_b = getattr(out1[3][0], "_forge_positions")
+    assert torch.is_tensor(pos_a) and torch.is_tensor(pos_b)
+    assert pos_a.tolist() != pos_b.tolist()       # same length, different span
+    assert 8 not in pos_a.tolist() and 8 not in pos_b.tolist()
+    store = cache._cold_store
+    assert store is not None
+    assert store.positions.tolist().count(8) == 1  # union view dedupes metadata
+    assert all(8 in store._layer_positions[i].tolist() for i in (0, 1, 3))
+    per_row = 32  # fp32 [1,1,1,4] K+V for one logical position in one layer
+    assert store.nbytes == sum(store._layer_positions[i].numel() * per_row
+                               for i in (0, 1, 3))
+
+    appended = _kv2_append_all(out1, (0, 1, 3), length)
+    tap.pointer = 7                             # shared run 7..10; only 8 is cold
+    out2 = cache.compact_past_kv([
+        appended[0], appended[1], conv_state, appended[3], None])
+
+    assert out2[2] is conv_state and out2[4] is None
+    assert cache.last_keep_positions is None
+    assert cache.info()["recall_events"] == 2       # one augmentation per logical group
+    assert cache.info()["recalled_tokens"] == 2
+    for idx in (0, 1, 3):
+        assert out2[idx][0].shape[-2] == cache.budget  # iso-budget per group
+        stamp = getattr(out2[idx][0], "_forge_positions")
+        assert torch.is_tensor(stamp)
+        assert stamp.tolist() == sorted(stamp.tolist())
+        assert 8 in stamp.tolist()
+        assert torch.allclose(out2[idx][0][0, 0, :, 0], stamp.float())
+        slot = int((stamp == 8).nonzero(as_tuple=True)[0].item())
+        assert out2[idx][0][0, 0, slot, 0].item() == 8.0
+        assert out2[idx][1][0, 0, slot, 0].item() == 1008.0
+        hot = set(stamp.tolist())
+        cold = set(store._layer_positions.get(idx, torch.empty(0, dtype=torch.long)).tolist())
+        assert not (hot & cold)                         # hot/cold are disjoint
+
+
+def test_kv2_multigroup_position_hot_in_b_recalls_only_group_a(monkeypatch):
+    _cold_test_env(monkeypatch)
+    length = 16
+    cache = _kv2_cold_cache(length)
+    exact = torch.zeros(length)
+    for pos, score in [(0, 10.0), (1, 10.0), (2, 10.0), (3, 10.0),
+                       (4, 10.0), (6, 9.0), (8, 5.0), (7, 4.0), (9, 4.0)]:
+        exact[pos] = score
+    cache._prefill_importance = exact
+    tap, past, conv_state = _kv2_multi_inputs(cache)
+
+    out1 = cache.compact_past_kv(past)
+    pos_a = getattr(out1[0][0], "_forge_positions")
+    pos_b = getattr(out1[3][0], "_forge_positions")
+    assert 8 not in pos_a.tolist()                 # cold in full-attention group A
+    assert 8 in pos_b.tolist()                     # still hot in trailing group B
+    store = cache._cold_store
+    assert all(8 in store._layer_positions[i].tolist() for i in (0, 1))
+    assert 8 not in store._layer_positions[3].tolist()
+
+    appended = _kv2_append_all(out1, (0, 1, 3), length)
+    tap.pointer = 7
+    out2 = cache.compact_past_kv([
+        appended[0], appended[1], conv_state, appended[3], None])
+
+    assert cache.info()["recall_events"] == 1       # group B was already hot -> no-op
+    assert cache.info()["recalled_tokens"] == 2     # run positions 7,8 in group A
+    assert 8 in getattr(out2[0][0], "_forge_positions").tolist()
+    assert 8 in getattr(out2[3][0], "_forge_positions").tolist()
+    assert all(8 not in store._layer_positions[i].tolist() for i in (0, 1))
+    assert 8 not in store._layer_positions[3].tolist()
+
+
+def test_cold_store_per_layer_accounting_and_scoped_remove(monkeypatch):
+    _cold_test_env(monkeypatch)
+    from forge.engine.kv.kv2_kv import KVColdTierStore
+
+    ka, va = _positioned_span(8, 1)
+    kb, vb = _positioned_span(8, 1)
+    positions = torch.tensor([8])
+    slots = torch.tensor([0])
+    row_bytes = 32
+
+    store = KVColdTierStore()
+    added, capped = store.admit([(0, ka, va), (1, ka.clone(), va.clone())],
+                                positions, slots, cap_bytes=2 * row_bytes)
+    assert (added, capped) == (1, False)
+    assert store.nbytes == 2 * row_bytes
+    added, capped = store.admit([(2, kb, vb)], positions, slots,
+                                cap_bytes=3 * row_bytes)
+    assert (added, capped) == (1, False)
+    assert store.nbytes == 3 * row_bytes
+    assert store.positions.tolist() == [8]          # shared logical metadata once
+
+    before = store.nbytes
+    added, capped = store.admit([(0, ka, va), (1, ka.clone(), va.clone())],
+                                positions, slots, cap_bytes=3 * row_bytes)
+    assert (added, capped) == (0, False)            # same layer/position never double-counts
+    assert store.nbytes == before
+
+    got = store.gather([8], [0, 1, 2])
+    assert got is not None and got[0].tolist() == [8]
+    store.remove([8], layer_ids=[0, 1])
+    assert store.nbytes == row_bytes                # layer 2's independent row remains
+    assert store.positions.tolist() == [8]
+    store.remove([8], layer_ids=[0, 1])             # repeated removal is a no-op
+    assert store.nbytes == row_bytes
+    store.remove([8], layer_ids=[2])
+    assert store.nbytes == 0
+    assert store.positions.numel() == 0
+
+    blocked = KVColdTierStore()
+    blocked.admit([(0, ka, va), (1, ka.clone(), va.clone())],
+                  positions, slots, cap_bytes=2 * row_bytes)
+    added, capped = blocked.admit([(2, kb, vb)], positions, slots,
+                                  cap_bytes=3 * row_bytes - 1)
+    assert (added, capped) == (0, True)             # atomic group-position admission
+    assert blocked.nbytes == 2 * row_bytes
+
+
+def test_kv2_multigroup_conflicting_logical_clock_disables_cold(monkeypatch):
+    _cold_test_env(monkeypatch)
+    multi = _kv2_cold_cache(20)
+    k20, v20 = _positioned_kv(20)
+    k10, v10 = _positioned_kv(10)
+    k20._forge_logical_len = 20
+    k10._forge_logical_len = 10      # not one shared logical stream clock
+    out = multi.compact_past_kv([(k20, v20), (k10, v10)])
+    assert out[0][0].shape[-2] <= multi.budget
+    assert out[1][0].shape[-2] <= multi.budget
+    assert multi.info()["cold_positions"] == 0
+    assert multi._cold_store is None
