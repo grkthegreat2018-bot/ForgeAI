@@ -32,6 +32,15 @@ from forge.model_loader import unpack_output_with_kv
 from forge.evolution.auto_targets import self_improve
 from forge.decoding.spec_adapt import SpecAdaptController, spec_adapt_enabled
 
+# Degeneration-guard kill switch for fixed-length speed measurement.
+# The guard (same-token x8 / <40% unique in last 20) is production UX —
+# it stops base models emitting infinite garbage — but it makes decode
+# timing unmeasurable exactly when a model degenerates (qwen/lfm3 digit
+# spam truncated prod3 probes at 19-92 tokens). Read at runtime from the
+# module global so tests can monkeypatch; default ON.
+DEGEN_GUARD_ENABLED = os.environ.get(
+    "FORGE_DEGEN_GUARD", "1").strip().lower() not in {"0", "off", "false"}
+
 
 def _load_spec_draft_vocab(source=None) -> list[int] | None:
     """Load an optional restricted draft vocabulary (openset X1-style).
@@ -514,7 +523,7 @@ class StandardDecoding(DecodingStrategy):
 
             # Degeneration guard: detect repetitive garbage and stop early.
             # Critical for base models that haven't learned to emit EOS.
-            _stop = (
+            _stop = DEGEN_GUARD_ENABLED and (
                 (len(generated_ids) >= MAX_REPEAT
                  and all(g == tok_id for g in generated_ids[-MAX_REPEAT:]))
                 or (len(generated_ids) >= 20
@@ -666,12 +675,13 @@ class StandardDecoding(DecodingStrategy):
             if suffix_mem is not None:
                 suffix_mem.feed_one(tok_id)
             _stop = tok_id in eos_set
-            if not _stop and len(generated_ids) >= MAX_REPEAT and all(g == tok_id for g in generated_ids[-MAX_REPEAT:]):
-                _stop = True
-            if not _stop and len(generated_ids) >= 20:
-                recent = generated_ids[-20:]
-                if len(set(recent)) / len(recent) < 0.4:
+            if DEGEN_GUARD_ENABLED:
+                if not _stop and len(generated_ids) >= MAX_REPEAT and all(g == tok_id for g in generated_ids[-MAX_REPEAT:]):
                     _stop = True
+                if not _stop and len(generated_ids) >= 20:
+                    recent = generated_ids[-20:]
+                    if len(set(recent)) / len(recent) < 0.4:
+                        _stop = True
             if not _stop:
                 _generated_tokens.append(next_token)
                 if stop_matcher is not None and stop_matcher.push(tok_id):
@@ -1858,12 +1868,13 @@ class DoLaDecoding(DecodingStrategy):
             generated_ids.append(tok_id)
             if tok_id in eos_set:
                 break
-            if len(generated_ids) >= MAX_REPEAT and all(g == tok_id for g in generated_ids[-MAX_REPEAT:]):
-                break
-            if len(generated_ids) >= 20:
-                recent = generated_ids[-20:]
-                if len(set(recent)) / len(recent) < 0.4:
+            if DEGEN_GUARD_ENABLED:
+                if len(generated_ids) >= MAX_REPEAT and all(g == tok_id for g in generated_ids[-MAX_REPEAT:]):
                     break
+                if len(generated_ids) >= 20:
+                    recent = generated_ids[-20:]
+                    if len(set(recent)) / len(recent) < 0.4:
+                        break
 
             _generated_tokens.append(next_token)
             with torch.inference_mode():
@@ -2509,15 +2520,16 @@ class SpecBoundDecoding(DecodingStrategy):
                 if tok in eos_set:
                     stop = True
                     break
-                if len(generated_ids) >= MAX_REPEAT and all(g == tok
-                       for g in generated_ids[-MAX_REPEAT:]):
-                    stop = True
-                    break
-                if len(generated_ids) >= 20:
-                    recent = generated_ids[-20:]
-                    if len(set(recent)) / len(recent) < 0.4:
+                if DEGEN_GUARD_ENABLED:
+                    if len(generated_ids) >= MAX_REPEAT and all(g == tok
+                           for g in generated_ids[-MAX_REPEAT:]):
                         stop = True
                         break
+                    if len(generated_ids) >= 20:
+                        recent = generated_ids[-20:]
+                        if len(set(recent)) / len(recent) < 0.4:
+                            stop = True
+                            break
                 _generated_tokens.append(
                     torch.tensor([[tok]], device=device))
                 n_kept += 1

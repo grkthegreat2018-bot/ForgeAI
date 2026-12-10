@@ -69,7 +69,12 @@ def _pick(logits_row: torch.Tensor, gen: list[int],
 
 def _degenerate(out: list[int]) -> bool:
     """Mirror StandardDecoding's degeneration guard (decoding.py): same
-    token x8, or <40% unique over the last 20 generated tokens."""
+    token x8, or <40% unique over the last 20 generated tokens. Honors
+    decoding.DEGEN_GUARD_ENABLED (FORGE_DEGEN_GUARD=0 disables) so
+    fixed-length speed probes measure full-length decode."""
+    from forge.engine.decoding import DEGEN_GUARD_ENABLED
+    if not DEGEN_GUARD_ENABLED:
+        return False
     n = len(out)
     if n >= 8 and len(set(out[-8:])) == 1:
         return True
