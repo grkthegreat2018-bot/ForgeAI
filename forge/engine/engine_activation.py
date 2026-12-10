@@ -1,4 +1,4 @@
-"""Feature activation, quantization, and warmup mixin for ForgeEngine."""
+﻿"""Feature activation, quantization, and warmup mixin for ForgeEngine."""
 import os
 from dataclasses import replace
 from pathlib import Path
@@ -866,32 +866,66 @@ class _ActivationMixin:
     }
 
     def _save_original_weights(self):
-        """Snapshot model weights to CPU RAM before in-place quantization.
+        """Snapshot model weights + linear modules to CPU RAM before quantization.
 
-        Stores a CPU-side copy of every parameter so ``activate(quantize=None)``
-        can restore the original bf16 weights after a prior quantization pass.
-        Without this, quantization is "sticky" — re-activating without
-        ``quantize=`` leaves the quantized (slower) weights in place.
+        Most quantizers REPLACE module objects (nn.Linear -> ForgeQuantLinear
+        etc.), which restructures parameter names — a pure tensor-data snapshot
+        cannot restore them. We therefore deep-copy every nn.Linear module
+        (one at a time, straight to CPU, so transient GPU overhead is a single
+        layer) and snapshot remaining parameters as plain tensors.
+        ``activate(quantize=None)`` then swaps the original module objects back.
         """
+        import copy as _copy
         self._original_weights = {}
+        self._original_modules = {}
+        linear_paths = []
+        for name, mod in self.model.named_modules():
+            if type(mod) is nn.Linear or isinstance(mod, nn.Linear):
+                self._original_modules[name] = _copy.deepcopy(mod).cpu()
+                linear_paths.append(name + ".")
         for name, param in self.model.named_parameters():
+            # params owned by saved linear modules ride along with the module copy
+            if any(name.startswith(p) for p in linear_paths):
+                continue
             self._original_weights[name] = param.data.cpu().clone()
-        self._log(f"Saved {len(self._original_weights)} weight tensors "
+        self._log(f"Saved {len(self._original_modules)} linear modules + "
+                  f"{len(self._original_weights)} loose weight tensors "
                   f"for quantization restore")
 
     def _restore_original_weights(self):
-        """Restore model weights from the CPU snapshot saved by _save_original_weights."""
+        """Restore original modules/weights saved by _save_original_weights.
+
+        Swaps quantized replacement modules back to the original nn.Linear
+        objects, then restores any remaining loose parameters. This is what
+        makes ``activate(quantize=None)`` actually return the model to bf16
+        execution rather than just copying tensor bytes into quantized modules.
+        """
         if not hasattr(self, '_original_weights') or self._original_weights is None:
             self._log("No original weights snapshot to restore", level="warn")
             return
+        device = next(self.model.parameters()).device
+        n_swapped = 0
         with torch.no_grad():
+            for path, cpu_mod in getattr(self, "_original_modules", {}).items():
+                parent_path, _, attr = path.rpartition(".")
+                try:
+                    parent = (self.model.get_submodule(parent_path)
+                              if parent_path else self.model)
+                except AttributeError:
+                    continue
+                current = getattr(parent, attr, None)
+                if current is None or type(current) is not type(cpu_mod):
+                    setattr(parent, attr, cpu_mod.to(device))
+                    n_swapped += 1
+            restored = 0
             for name, param in self.model.named_parameters():
                 if name in self._original_weights:
                     saved = self._original_weights[name]
                     param.data = saved.to(param.device, dtype=param.dtype)
+                    restored += 1
         self._clear_cuda_cache()
-        self._log(f"Restored {len(self._original_weights)} weight tensors "
-                  f"from snapshot")
+        self._log(f"Restored {n_swapped} original modules + {restored} "
+                  f"loose weight tensors from snapshot")
 
     def _apply_quantization(self, mode: str) -> str | None:
         """Apply weight-only quantization with automatic fallback.
