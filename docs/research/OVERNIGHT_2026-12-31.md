@@ -477,3 +477,40 @@ The promotions observed used hoist_ctor (constructor caching) — the new
 ops did not drive these particular promotions, consistent with the
 coverage caveat above: they are cleanup/anti-regression machinery for
 later-generation code, not seed-level levers.
+
+
+## EXP16 FINAL VERDICT — growth loses to fixed-L6 at flagship scale (04:25)
+
+| arm | final loss | wall | avg tok/s | params |
+|---|---|---|---|---|
+| flagship L4→L6 growth@40% | 2.42 | 48.0 min | 86,596 | 50.07M |
+| control L6-from-scratch | **2.32** | 50.1 min | 82,477 | 50.07M |
+
+**The fixed-depth control beats growth by 0.10 nats at identical token
+budget**, while growth saves only 4% wall-clock (2.1 min). Interpretation:
+
+1. Why growth saves so little wall time here: training is output-head/
+   cross-entropy-bound at vocab 65536, not layer-bound — the memory-truth
+   probe measured 655KB/token in CE alone. Fewer layers early barely
+   moves step time when the head dominates FLOPs. Growth's compute
+   saving is structurally small in this regime.
+2. Why growth costs final loss: the new layers' learning curve restarts
+   at 40%, and the WSD decay phase then trains the full architecture for
+   less time than the control does. Fixed-L6 uses full capacity for all
+   248M tokens.
+3. Scale-dependence: EXP11 showed growth WINNING at tiny scale (3-min
+   runs, loss 4.647 vs 4.76 small-only, and beating big-from-scratch).
+   The inversion at flagship scale is the scientifically interesting
+   part — growth is a small-budget trick whose benefit inverts when the
+   budget is large enough for the fixed architecture to converge.
+
+**Practical verdict for the sub-hour training program**: the 48-minute
+premise stands (both arms are sub-hour to loss ~2.3-2.4), but depth
+growth should be DROPPED from the default recipe at this scale — fixed
+depth is both simpler and better. Growth may still matter for
+width/FFN or for much tighter budgets; EXP14 (growth timing sweep,
+queued) will map where the crossover sits. For the data-composition
+iteration loop (the primary use case) all comparisons are fixed-
+architecture anyway, so this changes nothing there.
+
+Control checkpoint: research/checkpoints/flagship_control.safetensors.
