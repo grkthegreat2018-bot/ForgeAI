@@ -1,5 +1,38 @@
 # Bug Log
 
+## 2026-12-30 - HyQuant KV: PRO-KV mean-offset bug class (fixed same-session)
+
+### Symptom
+forge/engine/kv/hyquant_kv.py 2-bit KV quantization used per-token absmax with
+no per-channel mean subtraction - the exact failure mode two independent 2026
+papers (PRO-KV / PinForge) showed collapses Qwen-family KV compression
+(GSM8K 80% -> 0%). Probe T7 measured Qwen2.5-0.5B K channel means at ~0.87x
+the mean signal magnitude; per-token absmax decodes to garbage
+(int4: 100% attention error vs 33% with mean subtraction).
+
+### Root cause
+Keys have large channel-consistent mean offsets; token-wise absmax scaling
+spreads levels across the offset instead of the signal. Literature-known fix:
+subtract a frozen per-channel mean before quantization, add back at dequant.
+
+### Fix
+Frozen per-channel mean estimated over first 256 appended tokens then frozen
+(calib_tokens); tokens appended before freeze forced high-precision. Tests:
+tests/unit/test_hyquant_mean_offset.py 6/6 CPU. T11 real-tensor validation:
+K reconstruction error layer0 41.6% -> 10.4%, layer12 66.4% -> 47.9%.
+V unaffected (mean offset is a K phenomenon).
+
+### Known-unfixed (logged for follow-up)
+- Append-time window classification never engages low-precision in streaming
+  decode: every newly appended token satisfies pos >= seq_len - window at
+  append time, so everything lands in the bf16 high-precision cache.
+- Asymmetric 2-bit level set {-1, 0, +0.5, +1} (missing -0.5) - positive
+  reconstruction bias.
+- high_bits=8 doc/param vs actual bf16 storage - compression accounting
+  overstates savings.
+
+---
+
 > NOTE: entries before ~2026-10 cite pre-migration `research/` paths —
 > production code moved to `forge/` (commit f1a7542). Map `research/<x>`
 > to `forge/<x>` when looking up old references.
