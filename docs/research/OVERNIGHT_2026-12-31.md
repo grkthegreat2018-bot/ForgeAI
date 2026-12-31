@@ -150,3 +150,37 @@ Next: EXP5 measures the actual 5070 throughput ceiling.
   constrained decoding already in engine. Routing proposer generation
   through Python-ish grammar constraints is the correct investment.
 - Shipped earlier tonight: exact-match checker fast path (1009b82).
+
+
+## Batch 3 — flagship training scale tests (~02:00-03:15)
+
+### EXP12 — d512 3000-step arms (24.6M tokens each, 1.5 tok/param non-embed)
+- A_base_L6_adamw: loss 4.781, 5.1min, 80.7k tok/s
+- B_growth_L4to6_adamw: loss 4.785 (tied), 4.7min (8% faster), 87.6k tok/s
+- C_growth_muon: NaN divergence — MinimalMuon at lr x6 (0.018) too hot.
+- REGIME FINDING: at 1.5 tok/param all arms are DATA-BOUND — capacity is not
+  the constraint, so growth shows no loss advantage (only speed). Growth
+  curriculum advantage is a capacity-bound-regime phenomenon (EXP11's win
+  was at smaller scale). Growth timing/sizing must match the tok/param
+  budget — do not expect benefit when deeply undertrained.
+- Weight tying is ON by default in ConfigurableResearchLLM — embed counted
+  once; vocab 65536 embed = 67% of the 50M param count at d512.
+
+### Memory/perf infrastructure lessons
+- GPU-resident token stream (int64) cost 3GB -> paging. Pinned CPU stream +
+  per-batch copy: d512/bs8 footprint 1.8GB, MFU 0.36, 83k tok/s.
+- nvidia-smi memory on Windows includes caching-allocator reserve; the real
+  paging signal is throughput collapse, not the GB reading.
+
+
+### EXP12b — muon instability (OPEN ISSUE, needs debugging)
+MinimalMuon (canonical Keller recipe, inline in pretrain_scratch.py):
+- lr0.5x/1x: loss stalls at 7.1-7.2 vs adamw 4.857 — learns but very slowly.
+- lr2x: NaN at step 300. EXP12 lr6x: NaN mid-run.
+- Non-monotonic learn-or-diverge pattern => orthogonalized updates are
+  near-noise or mis-scaled, NOT a simple LR problem. Suspects: (1) missing
+  RMS-matching update scale (newer muon variants multiply ~0.2*sqrt(d) to
+  match adamw update magnitudes); (2) bf16 Newton-Schulz numerics on
+  noise-dominated grads; (3) bs8x1024 too small for momentum coherence.
+- Verdict: adamw for flagship. Muon shelved — debug with reference
+  implementation comparison before trusting. Do not use MinimalMuon as-is.
