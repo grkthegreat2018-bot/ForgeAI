@@ -164,9 +164,12 @@ def main():
     ap.add_argument('--grow-depth', type=int, default=0)
     ap.add_argument('--grow-ffn', type=float, default=0.0)
     ap.add_argument('--max-time-minutes', type=float, default=0, help='hard cap, 0=off')
-    ap.add_argument('--ce-dtype', default='fp32', choices=['fp32', 'bf16'])
+    ap.add_argument('--ce-mode', default='chunked', choices=['fp32', 'bf16', 'chunked'])
+    ap.add_argument('--ce-chunk', type=int, default=512)
     ap.add_argument('--sc-ortho', type=float, default=0.0,
                     help='SC-Orthogonal penalty weight (0=off, try 0.01)')
+    ap.add_argument('--lr-schedule', action='store_true',
+                    help='enable WSD warmup-stable-decay schedule')
     ap.add_argument('--save', default='')
     ap.add_argument('--log-every', type=int, default=20)
     ap.add_argument('--seed', type=int, default=0)
@@ -214,6 +217,27 @@ def main():
         print(f"sc-orthogonal penalty on, weight {args.sc_ortho}")
     model.train()
 
+    # WSD (warmup-stable-decay / trapezoidal) schedule: warmup first 3%,
+    # stable, linear decay to 10% over final 20% of steps. Constant LR
+    # plateaus early and masks differences between experiment arms.
+    def lr_mult(step):
+        warm = max(1, int(args.steps * 0.03))
+        decay_start = int(args.steps * 0.8)
+        if step < warm:
+            return step / warm
+        if step < decay_start or not args.lr_schedule:
+            return 1.0
+        frac = (step - decay_start) / max(1, args.steps - decay_start)
+        return 1.0 - 0.9 * frac
+
+    def set_lr(mult):
+        opts = opt.opts if isinstance(opt, _MultiOpt) else [opt]
+        for o in opts:
+            for g in o.param_groups:
+                if 'base_lr' not in g:
+                    g['base_lr'] = g['lr']
+                g['lr'] = g['base_lr'] * mult
+
     def sample_batch(bs):
         starts = torch.randint(0, max_start, (bs,))
         offs = torch.arange(args.seq_len + 1)
@@ -228,6 +252,8 @@ def main():
     step = 0
     while step < args.steps:
         step += 1
+        if args.lr_schedule:
+            set_lr(lr_mult(step))
         if args.grow_at_step and step == args.grow_at_step and not grown:
             from forge.model.growth import grow_model_depth, grow_model_ffn
             if args.grow_depth:
@@ -273,17 +299,27 @@ def main():
         xb, yb = sample_batch(args.batch_size)
         opt.zero_grad()
         with torch.autocast('cuda', dtype=torch.bfloat16):
-            out = model(xb)
-            logits = out[0] if isinstance(out, tuple) else out
-            if args.ce_dtype == 'fp32':
-                loss = nn.functional.cross_entropy(
-                    logits.reshape(-1, logits.shape[-1]).float(), yb.reshape(-1))
+            if args.ce_mode == 'chunked':
+                # skip the in-model head matmul entirely; compute CE from
+                # post-norm hidden states with backward recompute — logits
+                # never materialize (measured: 655KB/token fp32 inside torch
+                # CE even for bf16 inputs, the binding memory constraint).
+                model._skip_head = True
+                out = model(xb, return_hidden=True)
+                hidden = out[2]
+                from forge.training.chunked_ce import chunked_cross_entropy
+                loss = chunked_cross_entropy(
+                    hidden.reshape(-1, hidden.shape[-1]), model.head.weight,
+                    yb.reshape(-1), chunk=args.ce_chunk)
             else:
-                # bf16-native CE: halves peak logits memory (no fp32 copy +
-                # no fp32 backward grad). CUDA softmax accumulates in fp32
-                # internally; empirical quality check in OVERNIGHT findings.
-                loss = nn.functional.cross_entropy(
-                    logits.reshape(-1, logits.shape[-1]), yb.reshape(-1))
+                out = model(xb)
+                logits = out[0] if isinstance(out, tuple) else out
+                if args.ce_mode == 'fp32':
+                    loss = nn.functional.cross_entropy(
+                        logits.reshape(-1, logits.shape[-1]).float(), yb.reshape(-1))
+                else:
+                    loss = nn.functional.cross_entropy(
+                        logits.reshape(-1, logits.shape[-1]), yb.reshape(-1))
         if sco is not None:
             loss = loss + sco.penalty()
         loss.backward()

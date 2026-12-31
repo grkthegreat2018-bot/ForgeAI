@@ -4937,3 +4937,140 @@ pointer, fall back to ungated argmax only when no consistent peak exists
 gains optional prev_pointer/monotone params; caches store last_pointer
 already (telemetry) — wire it through. Evidence target: prodrec32
 ctx1024/2% should go 4-5/6 -> 6/6 without regressing fidelity.
+## 2026-12-09 — Batch decode throughput investigation (user question: 1k tok/s possible?)
+
+### Headline result
+**YES — LFM3 batch decode hits 2088 tok/s aggregate at batch 16 in bf16** (quantization disabled at load):
+- batch 4: 565 tok/s (141/seq), batch 8: 1114 (139/seq), batch 16: 2088 (130/seq), VRAM 4.78GB
+- bf16 batch-16 is AT the memory roofline: ~7.7ms/step vs 7.3ms theoretical floor (4GB weights / 550GB/s)
+- single-stream production (batch 1, int4): 228 tok/s
+
+### Root-cause chain (why batching looked broken)
+1. Batched decode was ~40ms/step FLAT regardless of width (2-16) — overhead signature
+2. CUDA graph capture DOES succeed for LFM3 hybrid at batch widths (verified) — graphs replay fine
+3. Profiler: `_fq_int4_gemm_kernel` = 36.1ms of 40.7ms/step (88.8%), 143 calls ~252us each
+4. The batched int4 kernel used fp32-IEEE tl.dot — no tensor cores, latency-bound
+5. Auto-select quantization picks int4 because it fits VRAM — correct for batch-1 (1GB vs 4GB weight reads/step) but catastrophic at batch>=2
+6. activate(quantize=None) restore is ALSO buggy — copies weight data back but module classes stay ForgeQuantLinear; kernel still runs (needs investigation of module-swap restore)
+
+### int4 kernel fix in progress
+- bf16 tensor-core tl.dot: numerically EXACT (int4 vals are ints in [-8,7], exact in bf16; activations bf16-native; fp32 accumulate) — outputs bit-identical to ieee version in testing
+- 2x speedup so far (175->80us/call) but still 20x off the 3.8us memory floor for a 2048x2048 layer
+- sparse outlier correction path wastes 27us/layer in eager (per-forward dtype conversion of CONSTANT weights — cache candidate)
+- next: split-K sweep running (.devin/splitk_sweep.log) — fill 48 SMs at small batch
+- ref: Marlin (arXiv 2408.11743) — batched int4 GEMM is weight-load-bound in theory; subhadipmitra W4A16 triton blog — "no 4-bit weight read twice" + split-K for skinny M
+
+### Production implications (IMPORTANT for serving)
+- quantization auto-select should be BATCH-AWARE: int4 wins at batch 1 (228 tok/s vs bf16 ~137 memory floor), loses badly at batch>=2 with current kernel
+- if int4 kernel reaches floor: wins everywhere (4x less memory traffic than bf16)
+- warmup capture cost is brutal: 76-98s per batch width (torch.compile recompile per width) — batch serving needs pre-capture at activation or compile cache
+
+### evidence files
+- .devin/bf16_batch_probe.log — true bf16 numbers
+- .devin/batch_throughput.jsonl — original int4 batch probe
+
+## Session state 2026-12-09 late (context-critical handoff)
+
+### ForgeAI competition — prod3 measurements (clean methodology)
+- Probe: `.devin/compete_prod3_one.py` — subprocess per model, unique-salt prompts,
+  EOS suppressed via `eng._eos_token_ids = lambda: set()`, loop_detect=False.
+- **spark: 197.0 tok/s decode, 103ms TTFT, 6.3GB peak, forge_quant+StandardDecoding** — CLEAN fair number
+- granite+qwen still measuring at session end (rows append to .devin/model_competition.jsonl)
+- **lfm3 UNMEASURABLE: early termination root cause = `finish_sentence=True` default in generate()**
+  truncating at sentence boundaries. Fixed probe = `.devin/compete_prod4_one.py` (finish_sentence=False,
+  rows tagged prod4_*). TODO: after prod3 driver finishes, run:
+  `python .devin/compete_prod4_one.py research/checkpoints/lfm3_1p7b_cc lfm3_1p7b lfm3`
+  (GPU serialization — never overlap with other GPU work per FAILURE_CATALOG)
+- prod2 lessons: never run multi-model in one process (memory contamination),
+  never reuse prompts (prefix cache), finish_sentence corrupts decode timing.
+- restore bug FIXED+committed 893ef72: modules now deep-copied to CPU pre-quantize,
+  swapped back on activate(quantize=None); test_quant_restore.py 2/2.
+- unit gate revalidation post-kernel-change NEVER COMPLETED — pytest hung at
+  test_parable_port.py 63% while GPU-contended, was killed. Re-run when GPU idle:
+  `pytest tests/unit -q --tb=line` (expect ~4091+2 tests).
+- wiki updated: Quantization.md has the int4 batched kernel section (44c52f0).
+
+### VerdantTweaks (Vintage Story mod) — delegated to subagent a3dbe259
+- Source was LOST; only compiled zip exists. Subagent decompiling VerdantTweaks.dll
+  (extracted at D:\windsurf\VerdantTweaks\extracted) and fixing user-reported bugs:
+  foliage shader corruption after /rtp+/back, fruit press + barrel + grid recipes
+  hidden in handbook, lag spikes, slow world load/exit.
+- Logs evidence: crosspop hook inactive (FGC missing), roomtemp hooked 0 methods,
+  shipwright drakkar texture spam. Logs at %APPDATA%\VintagestoryData\Logs.
+
+## 2026-12-10 � prod5 measurement methodology fix + pointer temporal gating round
+
+### Degeneration guard was the lfm3/qwen truncation mechanism (CONFIRMED)
+- lfm3_trunc_diag.py on exact probe prompts: digit-salt prompts drive lfm3 into
+  repetitive digit loops (tail_uniq 0.32 < 0.4) and whitespace collapse; the
+  StandardDecoding degeneration guard (same-token x8 / <40% unique in last 20)
+  truncates generation mid-run. n192_trial1: 19 tokens of "1020 8989 230" loop.
+- Measurement-artifact compounding: probe counted RETOKENIZED output text �
+  whitespace-degenerate output ("       ") retokenizes to 1 token regardless of
+  steps actually decoded.
+- qwen prod3 corrupted the same way (gen192 truncated at 92, negative TTFT).
+- granite/spark never degenerate on these prompts � their prod3 rows were clean.
+- Fix committed 890b487: FORGE_DEGEN_GUARD=0 env opt-out covering all 4 guard
+  sites in decoding.py + lookahead mirror; tests/unit/test_degen_guard.py 3/3.
+- prod5 probe (.devin/compete_prod5_one.py) = guard disabled + step-count
+  denominator (dn=128 fixed, not retokenized count). lfm3 FIRST CLEAN NUMBER:
+  221.0 tok/s decode, 32.2ms TTFT (matches the known ~228 production figure).
+
+### Pointer temporal-consistency gating � implemented, validation running
+- Design per the 12-09 postmortem: prev_pointer/max_adv params on
+  pointer_prefetch_scores; forward-consistent peak (prev < p <= prev+8) beats
+  the raw argmax; ungated fallback only when NO consistent peak exists.
+- Event-level snapshot: prev_pointer_snap captured once per compact_past_kv so
+  multi-group resolutions in one event compare against the same prior time
+  point (mid-event last_pointer updates would make later groups reject the
+  correct same-time peak at d=0).
+- Wired: kv2 selection_boost + cold probe, snapkv boost + cold probe.
+- Unit tests: 3 new gating tests in test_kv2_kv.py; 71/71 kv tests pass.
+- KNOWN RESIDUAL (next refinement if validation shows it): noise-hijack � a
+  weak forward noise peak (~0.05-0.1) can outrank a strong genuine backward
+  restart because gating has no relative-strength rule. Candidate fix: require
+  gated peak >= ~25-30% of ungated peak. Aliasing case backward 0.9/fwd 0.4
+  (ratio .44) vs restart backward 0.5/fwd-noise 0.06 (ratio .12) suggests a
+  0.2-0.3 threshold separates them, but no evidence yet � sweep if prodrec32
+  shows regressions.
+- Validation: probe_prodrec32.py (bench_kv_needle lfm3, seeds 23/31, ctx
+  1024/2048, 32-char passkey, budget 2%) target ctx1024/2% 4-5/6 -> 6/6
+  without fidelity regression. Results in .devin/kv_needle_results.jsonl
+  tagged prodrec32_s*.
+
+### Pipeline state (GPU serialized per FAILURE_CATALOG)
+prod5 4-model driver -> prodrec32 bench -> full unit gate, chained in
+background shells. VerdantTweaks subagent from last session is a separate
+project (D:\windsurf\VerdantTweaks) � not part of this repo's chain.
+
+## 2026-12-30 research gap-fill session (arXiv exhaustion)
+- Exhaustive digest done earlier (9,539 records Dec 8-29). This session filled remaining gaps.
+- arXiv API went flaky (intermittent HTTP 500 on paginated queries) -> switched to bulk sources:
+  * taesiri/ArXivSignals HF dataset: daily parquet partitions ALL arXiv cats, LLM-curated (~600/day), May29-Dec30. Downloaded 90 partitions Aug19-Dec30 -> .devin/arxivsignals/*.parquet -> merged .devin/arxivsignals_corpus.jsonl (76,353 unique papers).
+  * labofsahil/arXiv-metadata-Dataset: 5.8GB full arXiv metadata JSONL (all cats, through ~Dec26). Range-parallel download .devin/hf_range_dl.py -> .devin/arxiv_metadata_full.json.part.* (resume-safe).
+  * arxiv_pull3.py: OR'd-category queries + adaptive window splitting � fixed the 500s. Running backfill Aug19-Dec7 core cats -> .devin/arxiv_backfill.jsonl (~23k+ records). NOTE: first attempt used 2025 dates by mistake, deleted.
+- Screening pipeline: screen_gaps.py -> gap_noncore_dec.jsonl (1,374), gap_backfill.jsonl (25,116), gap_boundary.jsonl (5). kw_scan.py -> kw_hits_{bf,nc}.jsonl per-bucket tags. Subagents screened: top-400 noncore + top-600 backfill + 770 bucket papers -> ~250 findings total in docs/research/RESEARCH_DIGEST_2026-12-30_GAPFILL.md sections G.1/G.2/G.2b.
+- Top new experiment candidates: youxai-webgpu GDN spec-decode rollback (bit-identical, RTX5070), Tail-Replay/SuffixReplay hybrid prefix caching, GDN Tree-Scan spec decode, LinQuant+LeapQuant recurrent-state quant, PocketRL 7B-on-5090 RLVR, Floodgates looped-MTP drafters, OPAL dense->linear conversion, c�-rule scheduler, KVMem/BOOST/CoMoE offload trio.
+- parse_meta_dump.py ready for when 5.8GB lands: filters window+cats+REL regex, dedupes vs covered_ids+arxiv_window.
+
+
+## Shelved/dead-end notes from overnight 2026-12-31 (do not retry blindly)
+
+- **MinimalMuon (inline pretrain_scratch.py)**: unstable — slow learning at
+  lr<=6e-3, NaN at >=1.2e-2. Non-monotonic. Suspect missing RMS-matched
+  update scaling (compare modded-nanogpt reference) or bf16 NS numerics.
+  Shelved pending reference-implementation diff.
+- **Naive AST repair of evolved candidates**: 1.6% salvage on real failures.
+  Structural corruption, not cosmetic. Correct direction = prevention via
+  xgrammar-constrained generation.
+- **Chunked CE with per-chunk backward**: mathematically wrong (body graph
+  re-traversed per chunk through slice-scatter). Real fix = fused CE kernel.
+- **HyQuant symmetric-no-zero 2-bit levels**: much worse than asymmetric
+  (err 1.6 vs 0.4). Zero-as-a-level matters. Compressed fixed levels
+  {-0.6,-0.15,+0.15,+0.6} are the shipped winner.
+- **torch.compile on Windows training**: no benefit measured (EXP5). Not
+  worth the compile time for training loops here (inference still wins).
+- **8-bit Adam (bitsandbytes-style probe T1)**: NaN losses — do not trust
+  in ForgeAI training loops without debugging.
+- **GPU-resident token streams**: any corpus >100M tokens must be pinned-CPU
+  + per-batch copy. int64 streams waste 2x memory vs int32 for zero gain.

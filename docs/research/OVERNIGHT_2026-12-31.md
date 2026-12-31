@@ -184,3 +184,32 @@ MinimalMuon (canonical Keller recipe, inline in pretrain_scratch.py):
   noise-dominated grads; (3) bs8x1024 too small for momentum coherence.
 - Verdict: adamw for flagship. Muon shelved — debug with reference
   implementation comparison before trusting. Do not use MinimalMuon as-is.
+
+
+## Batch 4 — the memory truth + chunked CE (~03:30-04:20)
+
+### Memory truth probe (torch allocated, not nvidia-smi)
+- torch CE materializes fp32 log_softmax INTERNALLY even for bf16 inputs:
+  ~10 bytes/position/vocab = **655KB per token at vocab 65536**. This is the
+  binding memory constraint for large-vocab small models — not weights, not
+  activations.
+- bs8/seq1024 peak 7.44GB (fits); bs16/1024 peak 14.57GB (paging cliff).
+  batch x seq product is what matters: bs16/512 = 7.45GB.
+- Driver-logged memory_allocated post-step massively under-reports peak
+  (1.8GB vs true 7.44GB peak) — trust max_memory_allocated.
+
+### forge/training/chunked_ce.py — implemented + gradient-verified
+Custom autograd Function: forward computes CE in position-chunks without
+persisting logits; backward recomputes chunk-wise. 4/4 tests pass incl.
+bf16 CUDA. Integration uses the pre-existing _skip_head + return_hidden
+path (built for GRPO). VRAM collapses to 0.8GB at bs8 — memory problem
+fully solved.
+- **HONEST NEGATIVE**: throughput saturates ~44-46k tok/s regardless of
+  batch (bs8 46k, bs48 44k) — the head matmul is recomputed in backward and
+  dominates FLOPs at vocab 65536/d512. bf16-CE at bs8 (83k, fits in 7.4GB)
+  remains the throughput ceiling. Chunked CE is the wrong trade at this
+  scale/vocab but is THE enabler for seq2048+/larger-d regimes where even
+  bs8 overflows. Keep both paths (--ce-mode bf16|chunked).
+- Ceiling logic: head cost per token is FIXED (2x65536xd FLOPs x2 passes);
+  throughput per token is scale-invariant once matmuls are large. Only
+  vocab reduction or fused kernels break this ceiling.
