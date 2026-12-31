@@ -37,6 +37,14 @@ sys.path.insert(0, str(ROOT))
 def load_token_stream(data_dir: str, eos: int = 65535) -> np.ndarray:
     """Load packed_stream.bin if present (single sequential file — the SMR-safe
     format), else concatenate .ids.npy shards (slow: many tiny random reads)."""
+    # Explicit file path wins — EXP17 data-effect arms require distinct
+    # streams; the auto-discovery below silently loaded the merged stream
+    # for every arm regardless of --data (caught pre-analysis).
+    dp = Path(data_dir)
+    if dp.is_file() and dp.suffix == '.bin':
+        a = np.fromfile(dp, dtype=np.uint32)
+        print(f"token stream: {len(a) / 1e6:.1f}M tokens from {dp.name} (explicit)")
+        return a.astype(np.int32)
     for name in ('packed_stream_all.bin', 'packed_stream.bin'):
         packed = Path('research/data') / name
         if packed.exists():

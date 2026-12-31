@@ -3337,7 +3337,8 @@ class CodeEvolve:
             self._stage("syntax")
             self._log_program(code, island, self._eval_n,
                               _norm_hash(code),
-                              {"stage": "syntax"}, -1e9, prompt=prompt)
+                              {"stage": "syntax"}, -1e9, prompt=prompt,
+                              parent_hash=parent_h)
             self._feedback(code, 0.0, -1.0, prompt=prompt)
             self._note_fail(island)
             self._queue_gate_repair(
@@ -3530,8 +3531,13 @@ class CodeEvolve:
                      else "undefined" if undefined
                      else "dup")
             self._stage(stage)
+            # parent_hash matters on rejections too: without it the dup
+            # population is unattributable (measured overnight 2026-12-31:
+            # 100% of 41k dup rows had NULL parent_hash, blocking
+            # copy-vs-collision analysis of exploitation collapse).
             self._log_program(code, island, self._eval_n, ch,
-                              {"stage": stage}, -1e9, prompt=prompt)
+                              {"stage": stage}, -1e9, prompt=prompt,
+                              parent_hash=parent_h)
             # dup = valid code but no novelty — milder penalty than
             # a real failure; missing/incomplete/undefined = broke the contract
             self._feedback(code, 0.0 if (missing or incomplete or undefined)
