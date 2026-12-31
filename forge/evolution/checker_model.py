@@ -292,6 +292,27 @@ class SharedCheckerModel:
         self._device = torch.device(device)
         self._tokenizer_path = tokenizer_path or _DEFAULT_TOKENIZER_PATH
 
+        # The judge only earns its keep when a trained checkpoint exists —
+        # random-init generations are token noise: _parse_score almost never
+        # parses, so every check falls through to the heuristic anyway while
+        # the boot + dead generations burn real time/memory (measured in the
+        # overnight RSI audit 2026-12-31: zero useful judge output ever).
+        # Skip the build entirely unless FORGE_CHECKER_CKPT points at a
+        # trained checkpoint; the sleep/wake infra stays for when one exists.
+        import os as _os
+        _ckpt = _os.environ.get("FORGE_CHECKER_CKPT", "")
+        if not (_ckpt and _os.path.exists(_ckpt)):
+            self._model_failed = True
+            self._model = None
+            self._tokenizer = None
+            self._config = None
+            self._vocab_size = 256
+            self._max_seq_len = 128
+            self._unpack_output = None
+            print("  [SharedCheckerModel] no trained judge checkpoint "
+                  "(FORGE_CHECKER_CKPT) — fast-path + heuristic only")
+            return
+
         # Attempt to build the LLM. If anything fails, mark as failed and
         # rely on the heuristic fallback for all checks.
         try:
@@ -306,9 +327,9 @@ class SharedCheckerModel:
             self._vocab_size = cfg.vocab_size
             self._max_seq_len = cfg.max_seq_len
 
-            # Build model with random init (no checkpoint needed).
+            # Build model and load the trained judge checkpoint.
             self._model = ModelLoader.build_model_fast(
-                cfg, checkpoint_path=None)
+                cfg, checkpoint_path=_ckpt)
             self._model.eval()
 
             # Load tokenizer (LFM2.5 tokenizer — vocab 65536).
