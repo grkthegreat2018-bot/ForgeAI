@@ -39,13 +39,23 @@ class HyQuantKVCache(KVCacheStrategy):
     """
 
     def __init__(self, window_size: int = 64, vertical_ratio: float = 0.15,
-                 low_bits: int = 2, high_bits: int = 8):
+                 low_bits: int = 2, high_bits: int = 8, calib_tokens: int = 256):
         self.window_size = window_size
         self.vertical_ratio = vertical_ratio
         self.low_bits = low_bits
         self.high_bits = high_bits
+        self.calib_tokens = calib_tokens
         self._vertical_indices: set[int] = set()
         self._attention_hints: torch.Tensor | None = None
+        # Per-channel mean state (PRO-KV/PinForge fix — see RESEARCH digest §K/T7:
+        # K channel means are ~0.87x the mean signal magnitude; without subtraction
+        # the absmax scale is set by the offset and low-bit quantization decodes garbage)
+        self._k_mean = None      # (B, n_kv, 1, head_dim) fp32, frozen after calib
+        self._v_mean = None
+        self._mean_sum_k = None  # running accumulators
+        self._mean_sum_v = None
+        self._mean_count = 0
+        self._mean_frozen = False
 
     def init(self, n_heads, head_dim, n_kv_heads, max_seq_len, device, dtype):
         self.n_kv = n_kv_heads
@@ -102,15 +112,39 @@ class HyQuantKVCache(KVCacheStrategy):
             return True
         return position in self._vertical_indices
 
-    def _quantize_2bit(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _accumulate_mean(self, k_tok: torch.Tensor, v_tok: torch.Tensor):
+        """k_tok/v_tok: (B, n_kv, head_dim). Accumulate per-channel sums."""
+        if self._mean_sum_k is None:
+            self._mean_sum_k = torch.zeros(
+                1, self.n_kv, 1, self.head_dim, device=self.device, dtype=torch.float32)
+            self._mean_sum_v = torch.zeros_like(self._mean_sum_k)
+        # mean over batch (batch shares one mean estimate — per-channel stats are model-level)
+        self._mean_sum_k += k_tok.float().mean(dim=0).unsqueeze(0).unsqueeze(2)
+        self._mean_sum_v += v_tok.float().mean(dim=0).unsqueeze(0).unsqueeze(2)
+        self._mean_count += 1
+        if self._mean_count >= self.calib_tokens and not self._mean_frozen:
+            self._k_mean = (self._mean_sum_k / self._mean_count).to(torch.bfloat16)
+            self._v_mean = (self._mean_sum_v / self._mean_count).to(torch.bfloat16)
+            self._mean_frozen = True
+
+    def _get_mean(self, batch_size):
+        """Return broadcastable (B, n_kv, 1, head_dim) mean or zeros if not yet frozen."""
+        if self._mean_frozen and self._k_mean is not None:
+            return self._k_mean.expand(batch_size, -1, -1, -1), self._v_mean.expand(batch_size, -1, -1, -1)
+        return None, None
+
+    def _quantize_2bit(self, x: torch.Tensor, mean: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         """Quantize to 2-bit (4 levels: {-1, -0.5, 0.5, 1} * scale).
 
         Args:
             x: (..., head_dim) bf16 tensor
+            mean: optional per-channel mean (broadcastable) subtracted before scaling
         Returns:
             packed: (..., head_dim // 4) uint8 — 4 values per byte
             scales: (..., 1) float16 — per-token absmax scale
         """
+        if mean is not None:
+            x = x - mean.to(x.dtype)
         scales = x.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8).to(torch.float16)
         x_norm = (x / scales.to(x.dtype)).clamp(-1, 1)
         # 4 levels: {-1, 0, 0.5, 1} → indices {0, 1, 2, 3}
@@ -132,7 +166,7 @@ class HyQuantKVCache(KVCacheStrategy):
         return packed, scales
 
     def _dequantize_2bit(self, packed: torch.Tensor, scales: torch.Tensor,
-                         head_dim: int) -> torch.Tensor:
+                         head_dim: int, mean: torch.Tensor | None = None) -> torch.Tensor:
         """Dequantize 2-bit packed tensor back to bf16."""
         levels = torch.tensor([-1.0, 0.0, 0.5, 1.0], device=packed.device,
                               dtype=torch.bfloat16)
@@ -144,7 +178,10 @@ class HyQuantKVCache(KVCacheStrategy):
         idx = torch.stack([i0, i1, i2, i3], dim=-1).reshape(*packed.shape[:-1], -1)
         idx = idx[..., :head_dim]
         x_norm = levels[idx]  # (..., head_dim)
-        return x_norm * scales.to(torch.bfloat16)
+        out = x_norm * scales.to(torch.bfloat16)
+        if mean is not None:
+            out = out + mean.to(torch.bfloat16)
+        return out
 
     def append(self, k, v, position):
         self._ensure_allocated(k.shape[0])
@@ -155,13 +192,21 @@ class HyQuantKVCache(KVCacheStrategy):
                 break
             k_tok = k[:, :, i:i+1, :]  # (B, n_kv, 1, head_dim)
             v_tok = v[:, :, i:i+1, :]
-            if self._is_high_precision(pos):
-                self.k_high[:, :, pos, :] = k_tok.squeeze(2).to(torch.bfloat16)
-                self.v_high[:, :, pos, :] = v_tok.squeeze(2).to(torch.bfloat16)
+            k_flat = k_tok.squeeze(2)
+            v_flat = v_tok.squeeze(2)
+            if not self._mean_frozen:
+                self._accumulate_mean(k_flat, v_flat)
+            # Force high-precision until the per-channel mean is frozen —
+            # quantizing without it hits the PRO-KV mean-offset failure mode
+            if self._is_high_precision(pos) or not self._mean_frozen:
+                self.k_high[:, :, pos, :] = k_flat.to(torch.bfloat16)
+                self.v_high[:, :, pos, :] = v_flat.to(torch.bfloat16)
                 self._is_high[pos] = True
             else:
-                k_packed, k_scale = self._quantize_2bit(k_tok.squeeze(2))
-                v_packed, v_scale = self._quantize_2bit(v_tok.squeeze(2))
+                km = self._k_mean[0, :, 0, :].unsqueeze(0)
+                vm = self._v_mean[0, :, 0, :].unsqueeze(0)
+                k_packed, k_scale = self._quantize_2bit(k_flat, mean=km)
+                v_packed, v_scale = self._quantize_2bit(v_flat, mean=vm)
                 self.k_low_packed[:, :, pos, :] = k_packed
                 self.v_low_packed[:, :, pos, :] = v_packed
                 self.k_low_scales[:, :, pos, :] = k_scale
@@ -184,12 +229,14 @@ class HyQuantKVCache(KVCacheStrategy):
                     k_out[b, :, t, :] = self.k_high[b, :, pos, :]
                     v_out[b, :, t, :] = self.v_high[b, :, pos, :]
                 else:
+                    km = self._k_mean[0, :, 0, :] if self._mean_frozen else None
+                    vm = self._v_mean[0, :, 0, :] if self._mean_frozen else None
                     k_out[b, :, t, :] = self._dequantize_2bit(
                         self.k_low_packed[b, :, pos, :],
-                        self.k_low_scales[b, :, pos, :], self.head_dim)
+                        self.k_low_scales[b, :, pos, :], self.head_dim, mean=km)
                     v_out[b, :, t, :] = self._dequantize_2bit(
                         self.v_low_packed[b, :, pos, :],
-                        self.v_low_scales[b, :, pos, :], self.head_dim)
+                        self.v_low_scales[b, :, pos, :], self.head_dim, mean=vm)
         return k_out, v_out
 
     def clear(self):
@@ -203,6 +250,12 @@ class HyQuantKVCache(KVCacheStrategy):
         self.seq_len = 0
         self._is_high.clear()
         self._vertical_indices.clear()
+        self._k_mean = None
+        self._v_mean = None
+        self._mean_sum_k = None
+        self._mean_sum_v = None
+        self._mean_count = 0
+        self._mean_frozen = False
 
     def info(self):
         n_high = sum(1 for v in self._is_high.values() if v)
