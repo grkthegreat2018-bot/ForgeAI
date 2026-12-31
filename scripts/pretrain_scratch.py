@@ -62,6 +62,68 @@ def load_token_stream(data_dir: str, eos: int = 65535) -> np.ndarray:
     return stream
 
 
+class MinimalMuon(torch.optim.Optimizer):
+    """Canonical Muon (Keller Jordan): Newton-Schulz orthogonalized momentum
+    for 2D hidden weights; everything else should go to an aux AdamW — this
+    class handles only the params it's given. Nesterov momentum, then
+    orthogonalize the update via 5-step quintic Newton-Schulz in bf16."""
+
+    def __init__(self, params, lr=0.02, momentum=0.95, ns_steps=5):
+        super().__init__(params, dict(lr=lr, momentum=momentum, ns_steps=ns_steps))
+
+    @staticmethod
+    def _newton_schulz(G, steps):
+        a, b, c = 3.4445, -4.7750, 2.1428
+        X = G.bfloat16()
+        transposed = X.size(-2) > X.size(-1)
+        if transposed:
+            X = X.T
+        X = X / (X.norm() + 1e-7)
+        for _ in range(steps):
+            A = X @ X.T
+            B = b * A + c * (A @ A)
+            X = a * X + B @ X
+        if transposed:
+            X = X.T
+        return X
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        for group in self.param_groups:
+            lr, mom = group['lr'], group['momentum']
+            for p in group['params']:
+                if p.grad is None:
+                    continue
+                g = p.grad
+                state = self.state[p]
+                if 'buf' not in state:
+                    state['buf'] = torch.zeros_like(g)
+                buf = state['buf']
+                buf.mul_(mom).add_(g)
+                u = g.add(buf, alpha=mom)  # nesterov
+                if p.dim() == 2:
+                    u = self._newton_schulz(u, group['ns_steps']).to(p.dtype)
+                    scale = max(1.0, p.size(-2) / p.size(-1)) ** 0.5
+                    p.add_(u, alpha=-lr * scale)
+                else:
+                    p.add_(u, alpha=-lr)
+
+
+class _MultiOpt:
+    """Optimizer facade stepping multiple inner optimizers as one."""
+
+    def __init__(self, opts):
+        self.opts = list(opts)
+
+    def zero_grad(self):
+        for o in self.opts:
+            o.zero_grad()
+
+    def step(self):
+        for o in self.opts:
+            o.step()
+
+
 def build_model(args):
     from forge.config import ModelConfig
     from forge.model.llm import ConfigurableResearchLLM
@@ -115,8 +177,11 @@ def main():
     t_start = time.time()
 
     stream = load_token_stream(args.data)
-    stream_t = torch.from_numpy(stream.astype(np.int64)).to(dev)
-    n = stream_t.numel()
+    # Keep the stream in pinned CPU memory as int32 and copy per-batch —
+    # 382M tokens as GPU int64 costs 3GB VRAM for zero benefit; per-step
+    # batch transfer is ~64KB over 51GB/s pinned PCIe (microseconds).
+    stream_cpu = torch.from_numpy(stream.astype(np.int32)).pin_memory()
+    n = stream_cpu.numel()
     max_start = n - args.seq_len - 2
     if max_start <= 0:
         raise SystemExit(f"token stream too small ({n}) for seq_len {args.seq_len}")
@@ -128,11 +193,17 @@ def main():
 
     def make_opt(m):
         if args.optimizer == 'muon':
-            try:
-                from forge.training.optim.muon_sf_blockwise import MuonSF
-                return MuonSF(m.parameters(), lr=args.lr)
-            except Exception as e:
-                print(f"muon unavailable ({e}), falling back to adamw")
+            # canonical split: muon for 2D block weights, adamw for embed/head/norm
+            muon_params, adam_params = [], []
+            for name, p in m.named_parameters():
+                if p.dim() == 2 and 'embed' not in name and 'head' not in name:
+                    muon_params.append(p)
+                else:
+                    adam_params.append(p)
+            print(f"muon split: {len(muon_params)} muon / {len(adam_params)} adamw params")
+            opts = [MinimalMuon(muon_params, lr=args.lr * 6.0),
+                    torch.optim.AdamW(adam_params, lr=args.lr, betas=(0.9, 0.95), fused=True)]
+            return _MultiOpt(opts)
         return torch.optim.AdamW(m.parameters(), lr=args.lr, betas=(0.9, 0.95), fused=True)
 
     opt = make_opt(model)
@@ -144,10 +215,10 @@ def main():
     model.train()
 
     def sample_batch(bs):
-        starts = torch.randint(0, max_start, (bs,), device=dev)
-        offs = torch.arange(args.seq_len + 1, device=dev)
+        starts = torch.randint(0, max_start, (bs,))
+        offs = torch.arange(args.seq_len + 1)
         idx = starts.unsqueeze(1) + offs.unsqueeze(0)
-        seq = stream_t[idx]
+        seq = stream_cpu[idx].long().to(dev, non_blocking=True)
         return seq[:, :-1], seq[:, 1:]
 
     grown = False
@@ -168,7 +239,35 @@ def main():
             cfg.n_layers = len(model.blocks)
             nparams_new = sum(p.numel() for p in model.parameters())
             print(f"[growth] params {nparams / 1e6:.1f}M -> {nparams_new / 1e6:.1f}M")
-            opt = make_opt(model)  # fresh optimizer state post-growth
+            # Optimizer-state carry: growth creates NEW param objects (inserted
+            # blocks / replaced linears). Surviving params keep their momentum
+            # if we register only the unknown params instead of recreating the
+            # optimizer. EXP11's fresh-optimizer reset cost visible in the
+            # step-500 loss bump — this is the fix.
+            def register_new(optimizer, params):
+                known = {id(p) for g in optimizer.param_groups for p in g['params']}
+                fresh = [p for p in params if id(p) not in known]
+                if fresh:
+                    optimizer.add_param_group({'params': fresh})
+                return len(fresh)
+            if isinstance(opt, _MultiOpt) and len(opt.opts) == 2:
+                # muon split: route 2D non-embed/head to muon, rest to adamw
+                muo, ado = opt.opts
+                known = {id(p) for o in opt.opts for g in o.param_groups for p in g['params']}
+                fresh = [p for p in model.parameters() if id(p) not in known]
+                fm = [p for p in fresh if p.dim() == 2]
+                fa = [p for p in fresh if p.dim() != 2]
+                if fm:
+                    muo.add_param_group({'params': fm})
+                if fa:
+                    ado.add_param_group({'params': fa})
+                print(f"[growth] carried optimizer state; registered {len(fresh)} new params")
+            elif hasattr(opt, 'add_param_group'):
+                nreg = register_new(opt, list(model.parameters()))
+                print(f"[growth] carried optimizer state; registered {nreg} new params")
+            else:
+                opt = make_opt(model)
+                print("[growth] optimizer recreated (no add_param_group support)")
             grown = True
 
         xb, yb = sample_batch(args.batch_size)
