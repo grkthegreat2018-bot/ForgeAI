@@ -378,3 +378,102 @@ cross-distribution transfer, not in-domain generalization — explaining
 A train 4.5 vs holdout 6.9. Cross-model comparison stays internally valid
 (identical tails), but future packs should be document-shuffled at pack
 time, or holdout windows should be random-offset rather than tail.
+
+
+## RSI round 2 — mutator quality and the contamination discovery (~07:40–09:00)
+
+### improvement_pct sign audit — CLOSED, no bug
+`imp = (incumbent_score - baseline_score)/|baseline_score| × 100` where
+scores are sign-adjusted (`_sign = -1` for min goals, so higher score =
+better uniformly). Hand-verified: ms 2.0→1.5 gives scores −2.0→−1.5,
+imp = +25% — correctly positive for improvements in both minimization
+and maximization. The +24.5% fast_softmax result reported earlier is a
+genuine ms reduction and reproduces (+23.3% in the fresh-DB rerun).
+
+### The undefined-corruption mystery — contamination, not regeneration
+Fresh validation campaigns showed 83% undefined rejections even after
+the mutator fixes. Direct probing of the fixed mutator: **zero
+corruption in 320+ mutations** of the exact parent programs. The real
+mechanism:
+
+1. Pre-fix runs (the ones that exposed the corruption) wrote rows into
+   the shared validation DB — 23/37 rows annotation-poisoned.
+2. Some corrupted rows carry stage `done` with real bench metrics
+   (evaluated in the pre-gate era — impossible under today's static
+   undefined-gate, verified directly).
+3. Resume ingests only `ok=1` rows and re-gates just the top 3 — rows
+   4–24 entered elite pools **unchecked**, then circulated as parents
+   and crossover donors. Crossover recombines corrupted fragments into
+   novel byte sequences, so "fresh" corrupted children kept appearing
+   with clean-looking parent attribution.
+
+Fix shipped (`_def_time_undefined` + resume-ingestion quarantine,
+commit 5a47761): a static scan for names loaded in def-time positions
+(annotations/defaults/decorators) that module scope never defines.
+Such programs cannot exec at all, so any stored row matching is debris
+regardless of recorded stage. Fresh-DB validation after the fix:
+**undefined rejections 83%→0%**, dup_rescued firing, improvement
+reproduced. Lesson for harness design: resume ingestion is a trust
+boundary — anything written under a weaker gate must be re-validated
+under the current one, statically if possible.
+
+### Two new genuinely-improving mutator ops
+The overnight bandit stats showed all ops at mean delta ≈ −0.95: even
+valid mutations mostly regressed because the op set was too narrow/
+neutral. Added the two classic mechanical wins:
+
+- **`_ExprReuse`** (commit b30929a): duplicate pure namespace calls
+  within a function are evaluated once, reused after. Recursive purity
+  (`_deep_pure`) admits nested shapes like
+  `torch.sqrt(torch.sum(q*q, ...))` — the common real-world duplicate.
+  Excludes stochastic calls (would correlate independent draws) and
+  allocator/constructor calls (fresh-tensor identity is semantics under
+  in-place mutation), and any name reassigned in the function —
+  parameters included (probe caught the reassignment hole). Also fixed
+  a latent crash affecting every node-synthesizing op: ast.unparse
+  hard-fails on lineno-less nodes in py3.11; `_apply` now runs
+  `fix_missing_locations`. Insertion ops were silently producing
+  un-unparseable output before.
+- **`_InvariantHoist`** (commit 1b36041): loop-invariant code motion.
+  Pure invariant exprs inside loops evaluate once into a pre-loop temp.
+  The NodeTransformer list-return splice places hoists at the correct
+  nesting level — verified inner-invariant/outer-varying expressions
+  land exactly between the two loops. Constructor exclusion verified.
+
+Both verified execution-level semantic equality, not just compiles.
+8+7 tests, full regression green.
+
+### Mutation-surface exhaustion is now the binding constraint
+On the thin fast_softmax seed, `mutants_for` enumerates exactly 1
+variant; campaigns stagnate in dup rejects (14/17 in the fresh-DB run)
+because the seed's mutation surface is exhausted, not because the
+mutator is broken. This is the expected end-state for tiny targets —
+meaningful RSI validation needs fatter kernels. Open question for the
+next round: whether op-composition depth (`_compose` currently only
+pairs a subset) or seed diversity is the cheaper lever.
+
+
+### Op-coverage reality check (important negative context)
+Measured mutants_for enumeration across 14 real llm_* targets: 8 total
+variants, ZERO expr_reuse/invariant_hoist firings. Hand-written seeds
+contain little redundancy by construction — the new ops earn their keep
+on mutated/generated code in later generations, not on seed mutations.
+Surface exhaustion is pervasive across the target library, not just
+thin seeds. Implication: mutator quality work must either (a) target
+mid-generation code shapes specifically, or (b) add ops that CREATE new
+structure rather than clean up existing redundancy (composition,
+strength reduction, algorithmic swaps). The honest expectation for
+expr_reuse/invariant_hoist is anti-regression cleanup, not seed-level
+improvement.
+
+
+### End-to-end traction validation (EXP20, scaled_dot_product_attention)
+Final validation of the strengthened pipeline on a real kernel target
+(fresh DB): **+12.96% verified speedup in 0.6 CPU-minutes**, 15 evals,
+gate validity **82%** (vs 17% in the first pre-fix validation), zero
+undefined rejections, dup_rescued converting waste (3 rescues). Stage
+distribution: done 10 / dup 3 / test 5 — a healthy evolution funnel.
+The promotions observed used hoist_ctor (constructor caching) — the new
+ops did not drive these particular promotions, consistent with the
+coverage caveat above: they are cleanup/anti-regression machinery for
+later-generation code, not seed-level levers.
