@@ -213,3 +213,95 @@ fully solved.
 - Ceiling logic: head cost per token is FIXED (2x65536xd FLOPs x2 passes);
   throughput per token is scale-invariant once matmuls are large. Only
   vocab reduction or fused kernels break this ceiling.
+
+
+## Batch 5 — RSI harness: dup mechanism root-caused (~04:30-05:20)
+
+### The 75% dup crisis — mechanism finally identified
+DB probes on forge_evolve.db (54,814 rows):
+- 41,310 dup rows but dominated by LARGE-program regeneration (29,714 = 72%
+  of dups), not degenerate outputs. The proposer converges on re-emitting
+  good existing programs — exploitation collapse.
+- Empty-string hash regenerated 6,863 times: degenerate seeds in _seen
+  poisoned dup accounting (contract failures mislabeled as dup).
+- ALL dup rows have NULL parent_hash — gate logs dups before parent
+  attribution (instrumentation gap, now understood not fixed).
+- Correction to EXP9s earlier read: dup rate by prompt size is CONFOUNDED —
+  small-program targets have tiny mutation surfaces so collisions are
+  inevitable regardless of prompt design.
+
+### Fixes shipped (commit 085775f)
+1. Stage precedence: missing/incomplete/undefined BEFORE dup — degenerate
+   programs stop polluting dup stats.
+2. Dup-rescue: valid-program dups attempt a deterministic mutator rescue
+   before burning an LLM repair call. Zero LLM cost, breaks the
+   dup->repair->dup cycle WHEN mutator has traction.
+3. Literal-perturb zero fix: 0.0 * factor is always 0.0 — the most common
+   knob constant could never be perturbed. Now additive nudge.
+
+### Honest negative: mutator traction is narrow
+Probe: plain-python loop program 0/8 mutations, kernel-ish softmax 1/8
+(and that one corrupted the signature). Ops are torch/numpy-kernel-shaped
+(sort_reuse/hoist_ctor base weight 3.0). Rescue infrastructure is correct
+and zero-cost but real dup-rate impact needs a mutator strengthening round
+(generic ops with semantic diversity: statement reordering, memoization
+injection, constant sweeps). ALSO: production bandit stats show delta_mean
+~-0.96 across ALL ops — even where they fire, mutations mostly regress.
+The mutator needs quality work, not just coverage.
+
+
+## Batch 6 — mutator corruption fixed, end-to-end validated (~05:20-06:00)
+
+### Confirm-then-fix chain (each production-measured)
+1. EXP18 (CPU mut-only evolve, fast_softmax): 2/12 gated, **8/12 undefined**
+   rejections — the mutator was producing runtime-broken programs wholesale.
+2. Root cause 1: _LocalsBind attr-swap rewrote def-time contexts
+   (annotations/defaults/decorators) where the alias binding does not yet
+   exist — def fast_softmax(x: _lb0) class corruption.
+3. Root cause 2: _Funcify treated 	orch.exp(x) as a method call on the
+   module itself, emitting 	orch.exp(torch, x) — guaranteed runtime failure.
+   Both compile fine; both always die at runtime. This is the mechanism
+   behind the -0.96 production bandit delta.
+4. EXP18b after fixes: **undefined 8/12 -> 0/35, gate rate 17% -> 40%**,
+   dup_rescued firing in production, verified NEW BEST promotion (z=2.0).
+   75/75 unit tests pass.
+
+### Caveats
+- EXP18b improvement +24.5% is score-space inflation; absolute ms/call gain
+  is ~0.7% (0.05399 -> 0.05355). Harness validated, magnitude noise-level.
+- Mutation traction still narrow: 2-3/12 attempts mutate kernel-ish code,
+  near-zero on plain python. Coverage is the next mutator project.
+
+## EXP17 prepared — the data-effect matrix (pending GPU)
+Tests the iteration premise directly: identical models trained on
+pack1 (general 240M) vs pack2 (reasoning 142M), then a 2x2 loss matrix on
+held-out tails of both. Driver gained --holdout-tail for clean eval.
+If in-domain gaps are large and measurable at 50M-token scale, the
+sub-hour data-iteration loop is validated end-to-end.
+
+
+## Batch 7 — EXP16 FLAGSHIP: SUB-HOUR TRAINING PROVEN (~06:20)
+
+**EXP16_ROW flagship_growth: wall 48.0 min, final loss 2.42, 248M tokens,
+86.6k tok/s avg, 50.07M final params, growth L4->L6 at step 12,109 (40%).**
+
+The core premise is validated end-to-end: from-scratch pretraining of a
+full model with mid-run parameter growth completes in under an hour on a
+single RTX 5070 while the machine stays usable. Config that got there:
+- bf16-native CE at bs8/seq1024 (83-87k tok/s — the measured ceiling;
+  fp32 log-softmax materialization inside torch CE is the binding memory
+  constraint at vocab 65536, chunked-CE recompute trades throughput the
+  wrong way at this scale)
+- AdamW (muon unstable — NaN divergence pattern, not just LR)
+- WSD trapezoidal schedule, pinned CPU token stream (382M tokens)
+- depth growth with optimizer-state carry (first production use — no
+  post-growth loss spike visible in trajectory)
+- generation sanity: English sentences with topical coherence but
+  repetition degeneration — expected at 50M params / 248M tokens
+  (roughly 5 tok/param total, 15 tok/param non-embed)
+
+Loss trajectory context: 9.x init -> 2.42 final in 30k steps vs EXP12
+4.78 at 1500 steps constant-LR — WSD decay phase contributes the tail.
+
+What this unlocks (the actual goal): training-data composition decisions
+become measurable in real time. EXP17 running: 2x2 data-effect matrix.

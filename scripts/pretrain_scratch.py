@@ -171,6 +171,8 @@ def main():
     ap.add_argument('--lr-schedule', action='store_true',
                     help='enable WSD warmup-stable-decay schedule')
     ap.add_argument('--save', default='')
+    ap.add_argument('--holdout-tail', type=int, default=0,
+                    help='reserve this many tail tokens from sampling (clean eval)')
     ap.add_argument('--log-every', type=int, default=20)
     ap.add_argument('--seed', type=int, default=0)
     args = ap.parse_args()
@@ -185,7 +187,7 @@ def main():
     # batch transfer is ~64KB over 51GB/s pinned PCIe (microseconds).
     stream_cpu = torch.from_numpy(stream.astype(np.int32)).pin_memory()
     n = stream_cpu.numel()
-    max_start = n - args.seq_len - 2
+    max_start = n - args.seq_len - 2 - args.holdout_tail
     if max_start <= 0:
         raise SystemExit(f"token stream too small ({n}) for seq_len {args.seq_len}")
 

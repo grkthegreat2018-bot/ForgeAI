@@ -5074,3 +5074,21 @@ project (D:\windsurf\VerdantTweaks) � not part of this repo's chain.
   in ForgeAI training loops without debugging.
 - **GPU-resident token streams**: any corpus >100M tokens must be pinned-CPU
   + per-batch copy. int64 streams waste 2x memory vs int32 for zero gain.
+
+
+## 2026-12-31 ~05:50 session state (crash-resume notes)
+- EXP16 flagship RUNNING (~40min in, est 10-15 left): 30,273 steps bs8 bf16-CE
+  WSD growth L4->L6 at 12,109, optimizer carry first production use.
+  Log: .devin/overnight/exp16.log (buffered — flushes at exit)
+- NEXT QUEUED: EXP17 data-effect matrix (.devin/overnight/exp17_data_effect.py
+  + exp17_eval.py — driver gained --holdout-tail). Then t4b OLMoE expert
+  probe (.devin/probes/t4b_expert_predict_olmoe.py — fully downloaded 13.84GB).
+- EXP13 scortho + EXP14 growth-timing still unrun, lowest priority.
+- Committed tonight: chunked-CE (memory fix, throughput-negative at this
+  scale), dup-rescue + stage precedence, mutator corruption fixes
+  (locals_bind def-time swap + funcify module guard), zero-literal perturb.
+- Mutator validation: undefined rejections 8/12 -> 0/35 e2e on fast_softmax.
+- KEY OPEN: mutation traction narrow (kernel-shaped ops only); bandit
+  delta_mean -0.96 — mutator quality round needed. EXP18b improvement
+  +24.5% is SUSPECT (0.0539 -> 0.0535 is 0.7% — z-score inflation or
+  bench noise exploitation; needs honest recheck before citing).
