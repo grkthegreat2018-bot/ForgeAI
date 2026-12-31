@@ -309,3 +309,35 @@ fenced code; proposer bench 50% valid / 66.7% syntax with code in ALL
 - Symptom: `pytest tests/unit` run showed 243 failed + 16 errors across unrelated CPU test files (r37_mamba3, sift, r49_kda, ...), every failure `CUDA error: out of memory` inside `torch.manual_seed`/`torch.cuda` init; all files pass standalone.
 - Root cause: measurement artifact. `torch.manual_seed` initializes CUDA seeds when CUDA is available, and a minority of unit tests allocate CUDA tensors opportunistically. Two concurrent GPU benchmark probes (~4.3GB peak each, RTX 5070 12GB) plus the pytest process's own CUDA allocations exhausted VRAM; once the pytest CUDA context hit OOM it stayed poisoned, so every later CUDA-touching call failed — a cascade, not 243 real bugs.
 - Rule: never run the full unit suite concurrently with GPU benchmark/probe processes. Serialize: GPU probes first, then the suite (or vice versa). If concurrency is unavoidable, run the suite with `CUDA_VISIBLE_DEVICES=""` (reduces CUDA-path coverage — prefer serialization).
+
+
+## 2026-12-31 — HF cache corruption on Windows (symlink privilege + cross-drive move)
+
+**Symptom**: HF model caches appear present but empty (snapshot dirs with
+no files); downloads fail at the END with OSError WinError 1314 'A
+required privilege is not held by the client' in _create_symlink.
+
+**Root cause chain**:
+1. huggingface_hub's cache layout symlinks snapshot files -> blobs.
+   Creating symlinks on Windows requires admin or Developer Mode.
+2. The original cache on C: was built somehow with working links, but
+   moving it to D: (naive robocopy/copy) broke the link structure —
+   snapshot entries became empty shells.
+3. Fresh downloads then failed at the final symlink step even though
+   all blob bytes downloaded fine (wasted bandwidth, confusing timing).
+4. huggingface_hub 0.36+ no longer honors HF_HUB_DISABLE_SYMLINKS
+   (constant removed) — the env workaround is dead.
+
+**Fix**: snapshot_download(..., local_dir=r'D:\hf_cache\local\<name>')
+— local_dir mode bypasses the symlink cache layout entirely (plain
+copies). Tokenizers/small assets needed by scripts should be pinned
+this way and referenced by local path, not hub id. Also set HF_HOME
+unconditionally (not setdefault) in launched scripts — shell env
+snapshots predate user-level env changes, and setdefault keeps stale
+wrong values.
+
+**Also**: PowerShell Start-Process -RedirectStandardOutput writes
+UTF-16LE; python subprocess redirects write raw bytes. Log parsers must
+detect encoding (BOM/null bytes) — see exp16_compare._read_log.
+
+**Cost of the lesson**: ~2 hours of overnight GPU-chain debugging.
