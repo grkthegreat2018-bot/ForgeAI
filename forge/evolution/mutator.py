@@ -542,6 +542,153 @@ class _AttrSwap(ast.NodeTransformer):
         return node
 
 
+def _deep_pure(node: ast.AST) -> bool:
+    """Recursive purity for dedupe: an expression tree is duplicable when
+    every Call inside it is a torch/np/math namespace call (no methods —
+    their receiver's state is unknown), and every leaf is a simple value
+    form. Nested pure calls like `torch.sqrt(torch.sum(q*q, ...))` are
+    the most common real-world duplicate shape; the flat `_pure_args`
+    rejected them and the op never fired on real kernels (probe
+    overnight 2026-12-31)."""
+    leaf_ok = (ast.Constant, ast.Name, ast.Attribute, ast.Subscript,
+               ast.UnaryOp, ast.Tuple, ast.BinOp, ast.Compare)
+    for n in ast.walk(node):
+        if isinstance(n, ast.Call):
+            f = n.func
+            if not (isinstance(f, ast.Attribute)
+                    and isinstance(f.value, ast.Name)
+                    and f.value.id in _ExprReuse._NS
+                    and f.attr not in _ExprReuse._BANNED):
+                return False
+        elif isinstance(n, (ast.Expr, ast.stmt)):
+            return False
+        elif not isinstance(n, leaf_ok + (ast.Call, ast.keyword,
+                                          ast.Load, ast.Add, ast.Sub,
+                                          ast.Mult, ast.Div, ast.Pow,
+                                          ast.Mod, ast.USub, ast.UAdd,
+                                          ast.Eq, ast.NotEq, ast.Lt,
+                                          ast.LtE, ast.Gt, ast.GtE,
+                                          ast.MatMult, ast.FloorDiv)):
+            return False
+    return True
+
+
+def _shallow_calls(fn: ast.FunctionDef) -> list[ast.Call]:
+    """All Call nodes in a function body, NOT descending into nested
+    function/class/lambda scopes — those evaluate in a different frame,
+    so deduplicating them against outer uses would be wrong."""
+    out: list[ast.Call] = []
+
+    def _rec(node):
+        for ch in ast.iter_child_nodes(node):
+            if isinstance(ch, ast.Call):
+                out.append(ch)
+            if isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef,
+                               ast.Lambda, ast.ClassDef)):
+                continue
+            _rec(ch)
+
+    for stmt in fn.body:
+        _rec(stmt)
+    return out
+
+
+class _ExprReuse(ast.NodeTransformer):
+    """Duplicate pure namespace calls -> evaluate once, reuse the local.
+
+    Generalizes _SortReuse: `torch.exp(x)` computed twice in one function
+    becomes `_er0 = torch.exp(x)` bound at body top with later uses
+    replaced. The most common mechanical waste in generated kernels is
+    redundant recomputation; this op is semantics-preserving when:
+      - the call is a torch/np/math namespace call (not stochastic, not
+        an allocator — fresh-tensor identity and RNG state are semantics)
+      - args are pure (no nested calls) and every Name in them is a
+        function parameter or never assigned in the function (so the
+        value is identical at every use site)
+    Measured need overnight 2026-12-31: mutation ops were too narrow for
+    general programs; this pattern applies to almost any numeric code.
+    """
+
+    _NS = {"torch", "np", "numpy", "math"}
+    _BANNED = {"rand", "randn", "randint", "randperm", "dropout", "sample",
+               "bernoulli", "multinomial", "normal", "poisson", "uniform",
+               "random", "empty", "empty_like", "zeros", "zeros_like",
+               "ones", "ones_like", "full", "full_like", "tensor",
+               "as_tensor", "from_numpy", "clone", "manual_seed"}
+
+    def __init__(self, rank: int = 0) -> None:
+        self.changed = False
+        self.rank = rank          # which eligible dup-group to rewrite
+        self._n = 0
+
+    def visit_FunctionDef(self, node: ast.FunctionDef):
+        self.generic_visit(node)
+        calls = _shallow_calls(node)
+        groups: dict[str, list[ast.Call]] = {}
+        for c in calls:
+            f = c.func
+            if not (isinstance(f, ast.Attribute)
+                    and isinstance(f.value, ast.Name)
+                    and f.value.id in self._NS
+                    and f.attr not in self._BANNED
+                    and _deep_pure(c)):
+                continue
+            groups.setdefault(ast.dump(c), []).append(c)
+        assigned = _assigned_names(node)
+        elig = []
+        for _, grp in groups.items():
+            if len(grp) < 2:
+                continue
+            names = {n.id for c in grp for n in ast.walk(c)
+                     if isinstance(n, ast.Name)}
+            # Every name must be never-assigned anywhere in the function —
+            # parameters included, since `x = x * 2` between two uses makes
+            # them different values (probe caught this). Unassigned params
+            # and module globals pass naturally.
+            if all(n not in assigned for n in names):
+                elig.append(grp)
+        if not elig or self.rank >= len(elig):
+            return node
+        grp = elig[self.rank]
+        existing = {_unparse(n) for n in ast.walk(node)
+                    if isinstance(n, ast.Name)}
+        alias = f"_er{self._n}"
+        while alias in existing:
+            self._n += 1
+            alias = f"_er{self._n}"
+        key = ast.dump(grp[0])
+
+        class _Repl(ast.NodeTransformer):
+            def __init__(self):
+                self.n = 0
+
+            def visit_Call(self, cnode: ast.Call):
+                self.generic_visit(cnode)
+                if ast.dump(cnode) == key:
+                    self.n += 1
+                    return ast.Name(id=alias, ctx=ast.Load())
+                return cnode
+
+            def visit_FunctionDef(self, fnode: ast.FunctionDef):
+                if fnode is node:
+                    fnode.body = [self.visit(s) for s in fnode.body]
+                    return fnode
+                return fnode   # nested scopes: different frame, skip
+
+        repl = _Repl()
+        node = repl.visit(node)
+        if repl.n:
+            bind = ast.Assign(
+                targets=[ast.Name(id=alias, ctx=ast.Store())],
+                value=grp[0])
+            pos = 1 if (node.body and isinstance(node.body[0], ast.Expr)
+                        and isinstance(node.body[0].value, ast.Constant)
+                        and isinstance(node.body[0].value.value, str)) else 0
+            node.body.insert(pos, bind)
+            self.changed = True
+        return node
+
+
 class _WhileFor(ast.NodeTransformer):
     """i = lo; while i < hi: ...; i += step  ->  for i in range(lo,hi,step)
     Only fires on the strict counting pattern: no `continue`, no other
@@ -671,11 +818,11 @@ class Mutator:
 
     _OPS = ("sort_reuse", "hoist_ctor", "diff_swap", "masked_where",
             "funcify", "literal", "crossover", "arith_id", "set_member",
-            "locals_bind", "while_for")
+            "locals_bind", "while_for", "expr_reuse")
     _BASE_W = {"sort_reuse": 3.0, "hoist_ctor": 3.0, "diff_swap": 1.0,
                "masked_where": 1.0, "funcify": 1.0, "literal": 0.5,
                "crossover": 1.5, "arith_id": 1.0, "set_member": 1.0,
-               "locals_bind": 2.0, "while_for": 1.0}
+               "locals_bind": 2.0, "while_for": 1.0, "expr_reuse": 2.5}
 
     def __init__(self, seed: int = 0, db=None, tag_sig: str = "") -> None:
         self.rng = np.random.default_rng(seed)
@@ -758,6 +905,7 @@ class Mutator:
             "locals_bind": lambda t: self._apply(
                 t, _LocalsBind(self.rng)),
             "while_for": lambda t: self._apply(t, _WhileFor()),
+            "expr_reuse": lambda t: self._apply(t, _ExprReuse()),
         }
         # Thompson sample each op's bandit arm -> selection weight.
         w = np.array([self._BASE_W[op] * self.rng.beta(*self._stats[op])
@@ -1016,7 +1164,12 @@ class Mutator:
 
     @staticmethod
     def _apply(tree: ast.Module, tx) -> ast.Module:
-        return tx.visit(tree)
+        # fix_missing_locations: synthesized nodes (bind assignments,
+        # alias Names) carry no lineno and ast.unparse hard-fails on
+        # them in py3.11+ ('Assign' object has no attribute 'lineno').
+        # Ops that only rewrote existing nodes never noticed; ops that
+        # insert new statements silently produced un-unparseable output.
+        return ast.fix_missing_locations(tx.visit(tree))
 
     def _hoist(self, tree: ast.Module) -> ast.Module:
         h = _HoistCtors()
