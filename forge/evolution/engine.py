@@ -1076,15 +1076,14 @@ class ForgeEvolve:
             if not problem or not model_answer:
                 futures.append(None)
                 continue
-            req_text = (f"Problem: {problem}\n"
-                        f"Expected: {real_answer}\n"
-                        f"Answer: {model_answer}")
-            req = {
-                "prompt": req_text,
-                "requirements": str(real_answer) if real_answer is not None else "",
-                "expected": str(real_answer) if real_answer is not None else "",
-            }
-            fut = self._checker_pool.submit(self._checker.check, req)
+            # checker.check(question, answer, requirements) — passing a dict
+            # here raised TypeError inside the future and the LLM judge never
+            # ran (swallowed by the merge-loop except). Fixed contract.
+            fut = self._checker_pool.submit(
+                self._checker.check,
+                str(problem),
+                str(model_answer),
+                str(real_answer) if real_answer is not None else "")
             futures.append(fut)
 
         # Merge checker scores (non-blocking — if not ready, skip)

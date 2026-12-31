@@ -306,3 +306,84 @@ class TestSingleton:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "--tb=short"])
+
+
+# ── Exact-match fast path (EXP8 non-LLM handoff) ────────────────────────────
+
+from forge.evolution.checker_model import _exact_match_fastpath, _ground_truth_candidate
+
+
+class TestExactMatchFastpath:
+    def test_numeric_positive(self):
+        assert _exact_match_fastpath('The answer is 42.', '42') == 100.0
+
+    def test_numeric_decimal_tolerance(self):
+        assert _exact_match_fastpath('Result: 3.0 exactly', '3.00') == 100.0
+
+    def test_numeric_mismatch_falls_through(self):
+        # wrong number is NOT auto-zero — judge decides partial credit
+        assert _exact_match_fastpath('The answer is 41.', '42') is None
+
+    def test_empty_answer_zero(self):
+        assert _exact_match_fastpath('', '42') == 0.0
+        assert _exact_match_fastpath('   ', '42') == 0.0
+
+    def test_instruction_requirements_not_ground_truth(self):
+        assert _exact_match_fastpath('photosynthesis uses sunlight',
+                                     'Must mention photosynthesis') is None
+
+    def test_long_requirements_not_ground_truth(self):
+        long_req = 'x' * 150
+        assert _exact_match_fastpath(long_req, long_req) is None
+
+    def test_exact_text_match(self):
+        assert _exact_match_fastpath('Paris', 'Paris') == 100.0
+
+    def test_no_requirements_falls_through(self):
+        assert _exact_match_fastpath('some answer', '') is None
+
+
+class TestFastpathIntegration:
+    def test_check_short_circuits_llm(self):
+        # a checker whose model is missing must still return 100 via fastpath
+        # without needing any LLM at all
+        checker = SharedCheckerModel.__new__(SharedCheckerModel)
+        import threading
+        from forge.evolution.checker_model import _BoundedLRUCache, HeuristicChecker
+        checker._lock = threading.RLock()
+        checker._cache = _BoundedLRUCache(max_entries=8)
+        checker._heuristic = HeuristicChecker()
+        checker._is_sleeping = False
+        checker._model_failed = True
+        checker._model = None
+        score = checker.check('What is 6*7?', '6 times 7 is 42.', '42')
+        assert score == 100.0
+
+    def test_empty_answer_zero_no_llm(self):
+        checker = SharedCheckerModel.__new__(SharedCheckerModel)
+        import threading
+        from forge.evolution.checker_model import _BoundedLRUCache, HeuristicChecker
+        checker._lock = threading.RLock()
+        checker._cache = _BoundedLRUCache(max_entries=8)
+        checker._heuristic = HeuristicChecker()
+        checker._is_sleeping = False
+        checker._model_failed = True
+        checker._model = None
+        assert checker.check('q', '', '42') == 0.0
+
+    def test_check_batch_fastpath(self):
+        checker = SharedCheckerModel.__new__(SharedCheckerModel)
+        import threading
+        from forge.evolution.checker_model import _BoundedLRUCache, HeuristicChecker
+        checker._lock = threading.RLock()
+        checker._cache = _BoundedLRUCache(max_entries=8)
+        checker._heuristic = HeuristicChecker()
+        checker._is_sleeping = False
+        checker._model_failed = True
+        checker._model = None
+        scores = checker.check_batch([
+            {'question': 'q1', 'answer': 'it is 42', 'requirements': '42'},
+            {'question': 'q2', 'answer': '', 'requirements': '42'},
+        ])
+        assert scores[0] == 100.0
+        assert scores[1] == 0.0

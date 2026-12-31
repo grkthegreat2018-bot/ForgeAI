@@ -41,6 +41,69 @@ import torch
 
 logger = logging.getLogger(__name__)
 
+# ── Exact-match fast path (non-LLM handoff, EXP8) ─────────────────────────
+# When the caller passes ground truth in `requirements` (ForgeEvolve passes
+# str(real_answer)), exact/semantic matching beats any judge — the judge LLM
+# is random-init today so everything lands on keyword heuristics otherwise.
+# Positive-match only: a definite correct answer short-circuits to 100.0;
+# anything uncertain falls through to the LLM/heuristic path unchanged.
+
+_RE_NUM = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
+_INSTRUCTION_HINTS = ("must", "should", "contain", "include", "answer",
+                      "need", "require", "use ", "the answer", "correct")
+
+
+def _ground_truth_candidate(requirements: str) -> bool:
+    """Heuristic: does `requirements` look like a bare ground-truth answer
+    rather than scoring instructions?"""
+    r = requirements.strip()
+    if not r or len(r) > 100:
+        return False
+    if _RE_NUM.fullmatch(r):
+        return True
+    words = r.lower().split()
+    if len(words) <= 6 and not any(w in _INSTRUCTION_HINTS for w in words[:2]):
+        return True
+    return False
+
+
+def _exact_match_fastpath(answer: str, requirements: str) -> float | None:
+    """Return a definitive score without any LLM/heuristic work, or None.
+
+    Short-circuits:
+      - empty / whitespace answer -> 0.0 (no judge needed for nothing)
+      - exact semantic match vs ground-truth requirements -> 100.0
+      - numeric ground truth found as a number token in answer -> 100.0
+    """
+    if not answer or not answer.strip():
+        return 0.0
+    req = (requirements or "").strip()
+    if not req or not _ground_truth_candidate(req):
+        return None
+    # numeric ground truth: scan answer for a matching number token
+    m = _RE_NUM.fullmatch(req)
+    if m:
+        try:
+            want = float(req)
+        except ValueError:
+            want = None
+        if want is not None:
+            for tok in _RE_NUM.findall(answer):
+                try:
+                    if abs(float(tok) - want) <= max(1e-6, abs(want) * 1e-9):
+                        return 100.0
+                except ValueError:
+                    continue
+            return None  # numeric mismatch is NOT auto-zero — partial credit
+    # short text ground truth: semantic I/O match
+    try:
+        from forge.self_play.io_match import io_match
+        if io_match(req, answer.strip()):
+            return 100.0
+    except Exception:
+        pass
+    return None
+
 # ── Constants ──────────────────────────────────────────────────────────────
 
 _DEFAULT_TOKENIZER_PATH = str(
@@ -277,6 +340,11 @@ class SharedCheckerModel:
         generates an LLM response, parses the score, and falls back to the
         heuristic checker if parsing fails.
         """
+        # Fast path: exact ground-truth match needs no judge at all.
+        fast = _exact_match_fastpath(answer, requirements)
+        if fast is not None:
+            return fast
+
         cache_key = self._cache_key(question, answer, requirements)
         cached = self._cache.get(cache_key)
         if cached is not None:
@@ -303,8 +371,12 @@ class SharedCheckerModel:
         results: list[float | None] = [None] * len(items)
         uncached: list[tuple[int, dict]] = []
 
-        # Phase 1: cache lookup.
+        # Phase 1: exact-match fast path + cache lookup.
         for i, item in enumerate(items):
+            fast = _exact_match_fastpath(item["answer"], item["requirements"])
+            if fast is not None:
+                results[i] = fast
+                continue
             key = self._cache_key(
                 item["question"], item["answer"], item["requirements"])
             cached = self._cache.get(key)

@@ -1,0 +1,226 @@
+"""Minimal scratch-pretraining loop for fast training-data-effect iteration.
+
+Design goals (overnight R&D 2026-12-30/31, see docs/research/OVERNIGHT_2026-12-31.md):
+  - sub-hour full-model training on RTX 5070: measured ceiling ~150-190k tok/s
+    for the 13-23M class (EXP5) -> 12-23M x 20 tok/param fits in 22-51 min
+  - optional Net2Net growth mid-run (forge/model/growth.py) — train cheap
+    at small size, grow, continue (EXP6-verified lossless)
+  - tok/s + MFU logging built-in (the missing instrumentation)
+  - --max-time-minutes hard cap for use alongside a gaming/foreground machine
+
+Data: flat concatenation of pre-tokenized .ids.npy shards (tok_cache format:
+variable-length per-document arrays, concatenated with EOS separators), or any
+directory of .ids.npy files. Random-crop contiguous windows each step.
+
+Usage:
+  venv\\Scripts\\python.exe scripts\\pretrain_scratch.py \
+      --data research/data/tok_cache --steps 2000 --seq-len 1024 --batch-size 8 \
+      --d-model 384 --n-layers 6 --grow-at-step 1000 --grow-depth 2 --grow-ffn 0.5 \
+      --max-time-minutes 50 --save research/checkpoints/scratch_test.safetensors
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+
+def load_token_stream(data_dir: str, eos: int = 65535) -> np.ndarray:
+    """Load packed_stream.bin if present (single sequential file — the SMR-safe
+    format), else concatenate .ids.npy shards (slow: many tiny random reads)."""
+    packed = Path('research/data/packed_stream.bin')
+    if packed.exists():
+        a = np.fromfile(packed, dtype=np.uint32)
+        print(f"token stream: {len(a) / 1e6:.1f}M tokens from packed_stream.bin")
+        return a.astype(np.int32)
+    shards = sorted(Path(data_dir).rglob('*.ids.npy'))
+    if not shards:
+        raise SystemExit(f"no .ids.npy shards under {data_dir}")
+    parts = []
+    total = 0
+    for sp in shards:
+        a = np.load(sp, mmap_mode='r')
+        parts.append(np.asarray(a, dtype=np.int32))
+        total += len(a) + 1
+    stream = np.empty(total, dtype=np.int32)
+    pos = 0
+    for a in parts:
+        stream[pos:pos + len(a)] = a
+        stream[pos + len(a)] = eos
+        pos += len(a) + 1
+    print(f"token stream: {total / 1e6:.1f}M tokens from {len(shards)} shards")
+    return stream
+
+
+def build_model(args):
+    from forge.config import ModelConfig
+    from forge.model.llm import ConfigurableResearchLLM
+    cfg = ModelConfig(
+        vocab_size=args.vocab_size,
+        d_model=args.d_model,
+        n_layers=args.n_layers,
+        n_heads=args.n_heads,
+        n_kv_heads=args.n_kv_heads,
+        intermediate_size=args.intermediate_size or int(8 * args.d_model / 3),
+        attn_type="gqa",
+        attn_bias=False,
+        ffn_type="swiglu",
+        norm_type="rmsnorm",
+        rope_base=1_000_000.0,
+        max_seq_len=args.seq_len,
+        use_qk_norm=True,
+    )
+    model = ConfigurableResearchLLM(cfg)
+    return model, cfg
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--data', default='research/data/tok_cache')
+    ap.add_argument('--vocab-size', type=int, default=65536)
+    ap.add_argument('--d-model', type=int, default=384)
+    ap.add_argument('--n-layers', type=int, default=6)
+    ap.add_argument('--n-heads', type=int, default=6)
+    ap.add_argument('--n-kv-heads', type=int, default=2)
+    ap.add_argument('--intermediate-size', type=int, default=0)
+    ap.add_argument('--seq-len', type=int, default=1024)
+    ap.add_argument('--batch-size', type=int, default=8)
+    ap.add_argument('--steps', type=int, default=2000)
+    ap.add_argument('--lr', type=float, default=3e-3)
+    ap.add_argument('--optimizer', default='adamw', choices=['adamw', 'muon'])
+    ap.add_argument('--grow-at-step', type=int, default=0, help='0 = no growth')
+    ap.add_argument('--grow-depth', type=int, default=0)
+    ap.add_argument('--grow-ffn', type=float, default=0.0)
+    ap.add_argument('--max-time-minutes', type=float, default=0, help='hard cap, 0=off')
+    ap.add_argument('--ce-dtype', default='fp32', choices=['fp32', 'bf16'])
+    ap.add_argument('--save', default='')
+    ap.add_argument('--log-every', type=int, default=20)
+    ap.add_argument('--seed', type=int, default=0)
+    args = ap.parse_args()
+
+    torch.manual_seed(args.seed)
+    dev = 'cuda'
+    t_start = time.time()
+
+    stream = load_token_stream(args.data)
+    stream_t = torch.from_numpy(stream.astype(np.int64)).to(dev)
+    n = stream_t.numel()
+    max_start = n - args.seq_len - 2
+    if max_start <= 0:
+        raise SystemExit(f"token stream too small ({n}) for seq_len {args.seq_len}")
+
+    model, cfg = build_model(args)
+    model = model.to(dev)
+    nparams = sum(p.numel() for p in model.parameters())
+    print(f"model: {nparams / 1e6:.1f}M params, vocab {args.vocab_size}")
+
+    def make_opt(m):
+        if args.optimizer == 'muon':
+            try:
+                from forge.training.optim.muon_sf_blockwise import MuonSF
+                return MuonSF(m.parameters(), lr=args.lr)
+            except Exception as e:
+                print(f"muon unavailable ({e}), falling back to adamw")
+        return torch.optim.AdamW(m.parameters(), lr=args.lr, betas=(0.9, 0.95), fused=True)
+
+    opt = make_opt(model)
+    model.train()
+
+    def sample_batch(bs):
+        starts = torch.randint(0, max_start, (bs,), device=dev)
+        offs = torch.arange(args.seq_len + 1, device=dev)
+        idx = starts.unsqueeze(1) + offs.unsqueeze(0)
+        seq = stream_t[idx]
+        return seq[:, :-1], seq[:, 1:]
+
+    grown = False
+    tok_since_log, t_log = 0, time.time()
+    losses = []
+    tokens_total = 0
+    step = 0
+    while step < args.steps:
+        step += 1
+        if args.grow_at_step and step == args.grow_at_step and not grown:
+            from forge.model.growth import grow_model_depth, grow_model_ffn
+            if args.grow_depth:
+                positions = grow_model_depth(model, args.grow_depth)
+                print(f"[growth] inserted identity blocks at {positions}")
+            if args.grow_ffn > 0:
+                grow_model_ffn(model, args.grow_ffn)
+                print(f"[growth] ffn width +{args.grow_ffn * 100:.0f}%")
+            cfg.n_layers = len(model.blocks)
+            nparams_new = sum(p.numel() for p in model.parameters())
+            print(f"[growth] params {nparams / 1e6:.1f}M -> {nparams_new / 1e6:.1f}M")
+            opt = make_opt(model)  # fresh optimizer state post-growth
+            grown = True
+
+        xb, yb = sample_batch(args.batch_size)
+        opt.zero_grad()
+        with torch.autocast('cuda', dtype=torch.bfloat16):
+            out = model(xb)
+            logits = out[0] if isinstance(out, tuple) else out
+            if args.ce_dtype == 'fp32':
+                loss = nn.functional.cross_entropy(
+                    logits.reshape(-1, logits.shape[-1]).float(), yb.reshape(-1))
+            else:
+                # bf16-native CE: halves peak logits memory (no fp32 copy +
+                # no fp32 backward grad). CUDA softmax accumulates in fp32
+                # internally; empirical quality check in OVERNIGHT findings.
+                loss = nn.functional.cross_entropy(
+                    logits.reshape(-1, logits.shape[-1]), yb.reshape(-1))
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+        losses.append(loss.item())
+        tokens_total += args.batch_size * args.seq_len
+        tok_since_log += args.batch_size * args.seq_len
+
+        if step % args.log_every == 0:
+            dt = time.time() - t_log
+            tps = tok_since_log / dt
+            mfu = 6 * sum(p.numel() for p in model.parameters()) * (tok_since_log / dt) / dt / 69e12 * dt
+            mfu = 6 * sum(p.numel() for p in model.parameters()) * tps / 69e12
+            elapsed = time.time() - t_start
+            print(f"step {step}/{args.steps} loss {sum(losses[-args.log_every:]) / len(losses[-args.log_every:]):.3f} "
+                  f"tok/s {tps:.0f} mfu {mfu:.2f} vram {torch.cuda.memory_allocated() / 2**30:.1f}GB "
+                  f"elapsed {elapsed / 60:.1f}min", flush=True)
+            tok_since_log, t_log = 0, time.time()
+
+        if args.max_time_minutes and (time.time() - t_start) > args.max_time_minutes * 60:
+            print(f"[time-cap] hit {args.max_time_minutes}min at step {step}")
+            break
+
+    final = sum(losses[-50:]) / min(len(losses), 50)
+    total_min = (time.time() - t_start) / 60
+    summary = {
+        'steps': step, 'final_loss': round(final, 3),
+        'tokens_seen_m': round(tokens_total / 1e6, 1),
+        'minutes': round(total_min, 1),
+        'avg_tok_s': round(tokens_total / (time.time() - t_start)),
+        'params_m': round(sum(p.numel() for p in model.parameters()) / 1e6, 2),
+        'grown': grown,
+    }
+    print('PRETRAIN_SUMMARY ' + json.dumps(summary))
+    if args.save:
+        from safetensors.torch import save_file
+        sd = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+        Path(args.save).parent.mkdir(parents=True, exist_ok=True)
+        save_file(sd, args.save)
+        # stash config next to weights for later loading
+        import dataclasses
+        meta = dataclasses.asdict(cfg) if dataclasses.is_dataclass(cfg) else {}
+        Path(str(args.save) + '.config.json').write_text(json.dumps(meta, default=str))
+        print(f"saved {args.save}")
+
+
+if __name__ == '__main__':
+    main()
