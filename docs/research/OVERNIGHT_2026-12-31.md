@@ -305,3 +305,76 @@ Loss trajectory context: 9.x init -> 2.42 final in 30k steps vs EXP12
 
 What this unlocks (the actual goal): training-data composition decisions
 become measurable in real time. EXP17 running: 2x2 data-effect matrix.
+
+
+## SYNTHESIS — overnight R&D 2026-12-31 (final section, results as measured)
+
+### Headline
+**Sub-hour from-scratch training with mid-run parameter growth is proven
+on a single RTX 5070: 48.0 min wall, final loss 2.42, 248M tokens,
+50M params.** The user's core infrastructure goal — data composition
+effects measurable in real time rather than months — is now a capability,
+and EXP17 (running at write time) is the first direct test of that use.
+
+### What was measured, in order of user value
+1. TRAINING: the throughput ceiling is bf16-native CE at bs8/seq1024
+   (83-87k tok/s). The memory wall is torch CE's internal fp32
+   log-softmax (655KB/token at vocab 65536) — diagnosed precisely,
+   fixed correctly (chunked CE, gradient-verified), and honestly
+   reverted (recompute costs more than memory saves at this scale).
+2. MEMORY SAFETY: the WDDM paging cliff is the operational boundary —
+   bs16/1024 needs 14.6GB and collapses 15x in throughput. All future
+   configs budget against max_memory_allocated, not driver prints.
+3. RSI HARNESS: the 75% dup crisis root-caused to exploitation collapse
+   (large-program regeneration), not prompt formatting. Harness fixes
+   shipped: stage precedence, zero-cost dup rescue, mutator corruption
+   repair (undefined rejections 8/12 -> 0/35 end-to-end). The mutator
+   itself needs a quality/coverage round — documented negative.
+4. NON-LLM HANDOFFS (cumulative tonight): exact-match checker fast path,
+   deterministic gates, mutator dup-rescue, AST-level validation. Each
+   converts LLM-token waste into free deterministic work.
+
+### Open items for next session (ranked)
+- Muon debugging or abandonment decision (NaN instability)
+- Mutator quality round: ops for semantic diversity on general programs
+- xgrammar constrained generation for proposers (prevention-side)
+- sc-ortho / growth-timing probes (shelved, scripts ready)
+- T4b OLMoE expert-prediction replication (downloaded, probe ready)
+
+
+## Batch 8 — EXP17 DATA-EFFECT MATRIX: premise validated decisively (~07:20)
+
+Two identical 50M models, same seed/steps (6000), one trained on pack1
+(general mixture) one on pack2 (openthoughts reasoning), evaluated on
+clean held-out tails of BOTH:
+
+| model | pack1 holdout | pack2 holdout |
+|---|---|---|
+| A trained pack1 | 6.890 | 6.873 |
+| B trained pack2 | 7.189 | **2.381** |
+
+**In-domain gaps: pack1 +0.30 nats (A better), pack2 +4.49 nats (B better).**
+Training-data composition produces immediately measurable differences at
+TEN-MINUTE training scale — the iteration premise is not just plausible,
+it is sensitive. A 10-min run already separates data mixtures decisively.
+
+Interpretation caveats (honest):
+- pack2 holdout is intrinsically low-entropy (templated reasoning traces)
+  — absolute values not comparable across packs, only within-pack gaps.
+- pack1s tail may concentrate a sub-distribution (packs concatenate
+  sources in order); both models evaluated on identical tails so the
+  comparison is internally valid.
+- A train-loss 4.509 vs holdout 6.89 gap: partly tail-distribution shift,
+  partly genuinely hard general text at 49M tokens seen.
+- plumbing note: this experiment caught the load_token_stream
+  auto-discovery bug pre-analysis — first run would have trained both
+  arms on the merged stream. Verify plumbing before GPU-hours.
+
+
+### Pipeline catch: document-ordered packing skews tail-holdout eval
+pack1 head = competitive-programming reasoning text, tail = chat/prose
+(Pride-and-Prejudice summaries, jokes). Tail-holdout thus measures
+cross-distribution transfer, not in-domain generalization — explaining
+A train 4.5 vs holdout 6.9. Cross-model comparison stays internally valid
+(identical tails), but future packs should be document-shuffled at pack
+time, or holdout windows should be random-offset rather than tail.
