@@ -635,17 +635,52 @@ class _ExprReuse(ast.NodeTransformer):
                 continue
             groups.setdefault(ast.dump(c), []).append(c)
         assigned = _assigned_names(node)
+        # Stability relaxation: a name assigned exactly ONCE as a direct
+        # function-body statement (not nested in if/for/while/with/try)
+        # holds one unchanging value at every use site that the original
+        # program could reach without already being broken — uses before
+        # the assignment would NameError in the original too. Counting
+        # only direct-body assignments covers the common kernel shape
+        # (`e = torch.exp(x)` then repeated use), which the strict
+        # never-assigned guard excluded (measured: zero coverage on a
+        # duplicated-sqrt softmax kernel the op was built for).
+        stable: set[str] = set()
+        direct_assigns: dict[str, int] = {}
+        for stmt in node.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    for n in ast.walk(t):
+                        if isinstance(n, ast.Name):
+                            direct_assigns[n.id] = \
+                                direct_assigns.get(n.id, 0) + 1
+        nested_assigned = assigned - set(direct_assigns)
+        params = {a.arg for a in
+                  node.args.posonlyargs + node.args.args
+                  + node.args.kwonlyargs}
+        if node.args.vararg:
+            params.add(node.args.vararg.arg)
+        if node.args.kwarg:
+            params.add(node.args.kwarg.arg)
+        for name, cnt in direct_assigns.items():
+            # Params are excluded even when assigned exactly once: they
+            # are bound at function entry, so uses before the single
+            # assignment see the argument value and uses after see the
+            # new one — reassignment in disguise (`x = x * 2` would
+            # otherwise slip through the relaxation).
+            if cnt == 1 and name not in nested_assigned \
+                    and name not in params:
+                stable.add(name)
         elig = []
         for _, grp in groups.items():
             if len(grp) < 2:
                 continue
             names = {n.id for c in grp for n in ast.walk(c)
                      if isinstance(n, ast.Name)}
-            # Every name must be never-assigned anywhere in the function —
-            # parameters included, since `x = x * 2` between two uses makes
-            # them different values (probe caught this). Unassigned params
-            # and module globals pass naturally.
-            if all(n not in assigned for n in names):
+            # Unassigned names (params/globals) are stable; names in
+            # `stable` are single direct-body assignments; anything else
+            # (reassigned, loop/conditional-scoped) can differ between
+            # uses — dedupe would corrupt.
+            if all(n not in assigned or n in stable for n in names):
                 elig.append(grp)
         if not elig or self.rank >= len(elig):
             return node
@@ -684,6 +719,26 @@ class _ExprReuse(ast.NodeTransformer):
             pos = 1 if (node.body and isinstance(node.body[0], ast.Expr)
                         and isinstance(node.body[0].value, ast.Constant)
                         and isinstance(node.body[0].value.value, str)) else 0
+            # The binding must come AFTER every stable local it depends
+            # on: those are single direct-body assignments, so the insert
+            # point is past the latest one. Body-top insertion is only
+            # valid when the expr references nothing local — caught by
+            # execution-level testing (UnboundLocalError on
+            # `_er0 = torch.sqrt(torch.sum(e * e))` hoisted above
+            # `e = torch.exp(x)`).
+            grp_names = {n.id for c in grp for n in ast.walk(c)
+                         if isinstance(n, ast.Name)}
+            deps = grp_names & stable
+            if deps:
+                latest = pos - 1
+                for idx, stmt in enumerate(node.body):
+                    if isinstance(stmt, ast.Assign):
+                        tgts = {n.id for t in stmt.targets
+                                for n in ast.walk(t)
+                                if isinstance(n, ast.Name)}
+                        if tgts & deps:
+                            latest = max(latest, idx)
+                pos = max(pos, latest + 1)
             node.body.insert(pos, bind)
             self.changed = True
         return node
@@ -1004,7 +1059,8 @@ class Mutator:
         return [self(p) for p in prompts]
 
     _ENUM_SINGLES = ("sort_reuse", "hoist_ctor", "diff_swap",
-                     "arith_id", "set_member", "while_for")
+                     "arith_id", "set_member", "while_for",
+                     "expr_reuse", "invariant_hoist")
 
     def _variant(self, op: str, src: str, insp_tree=None, site=None,
                  seed: int | None = None,
@@ -1082,7 +1138,8 @@ class Mutator:
         txs = {"sort_reuse": _SortReuse, "hoist_ctor": None,
                "diff_swap": _DiffSwap, "masked_where": _MaskedWhere,
                "arith_id": _ArithIdentity, "set_member": _SetMember,
-               "while_for": _WhileFor}
+               "while_for": _WhileFor, "expr_reuse": _ExprReuse,
+               "invariant_hoist": _InvariantHoist}
         try:
             for op in (a, b):
                 if op == "hoist_ctor":
