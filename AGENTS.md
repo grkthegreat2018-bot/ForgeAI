@@ -2187,6 +2187,30 @@ $env:PYTHONPATH="D:\windsurf\ForgeAI"; D:\windsurf\ForgeAI\venv\Scripts\python.e
 D:\windsurf\ForgeAI\venv\Scripts\python.exe D:\windsurf\ForgeAI\scripts\bench_load_time.py
 ```
 
+## Scratch Pretraining — validated facts (overnight 2026-12-31)
+
+`scripts/pretrain_scratch.py` is the canonical from-scratch driver
+(packed binary streams in `research/data/packed_stream*.bin`, ~382M
+tokens, vocab 65536). **EXP16 proof: 48 min wall, loss 2.42, 50M params
+with depth growth mid-run** — sub-hour training is real. Hard facts:
+- **CE**: `--ce-mode bf16` at bs8/seq1024 is the throughput ceiling
+  (83-87k tok/s). torch CE materializes fp32 log-softmax internally even
+  for bf16 logits — 655KB/token at vocab 65536. `chunked` mode (backward
+  recompute) is gradient-exact and cuts VRAM 7.4→0.8GB but caps ~45k
+  tok/s — wrong trade at this scale, right tool for long-seq/large-d.
+- **WDDM paging cliff**: bs8/1024 peaks 7.44GB, bs16/1024 14.57GB.
+  Exceeding VRAM silently pages system memory — throughput collapses
+  ~15x, no OOM. Trust `max_memory_allocated`, not driver prints.
+- **Optimizers**: AdamW only. The inline Muon diverges non-monotonically
+  (NaN at 2x LR) — do not use until debugged.
+- **Growth**: `forge/model/growth.py` depth growth is function-exact
+  (logit diff 0.0). Optimizer-state carry works for depth; FFN growth
+  replaces modules (momentum loss there is inherent).
+- **RSI harness**: mutator corruption fixed (locals_bind def-time swaps,
+  funcify module guard) — but mutation traction is narrow on non-kernel
+  code; dup rate in production DBs is ~75% (exploitation collapse), the
+  top RSI waste item.
+
 ## Engine Invariants (from the ENGINE_CRITIQUE_DB fix pass)
 
 - **Report effective state, not requested state.** After any

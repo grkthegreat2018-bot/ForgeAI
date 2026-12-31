@@ -1238,3 +1238,25 @@ WORKAROUND DOCUMENTED — proper module-swap restore not yet implemented.
 Found during the batch-decode investigation (the fp32-ieee batched int4
 kernel made batch>=2 decode 5-10x slower than bf16; see scratchpad
 2026-12-09 entry).
+
+
+## 2026-12-31 — Mutator produced runtime-broken programs wholesale (RSI)
+
+**Symptom:** production bandit stats showed delta_mean -0.96 across ALL
+mutator ops; end-to-end validation: 8/12 proposals rejected undefined,
+gate rate 17%.
+**Root causes (two independent corruption paths):**
+1. `_LocalsBind` attr-swap rewrote def-time contexts — annotations,
+   decorators, default args evaluate BEFORE the body-top alias binding
+   exists, yielding `def f(x: _lb0)` programs that compile but always die
+   at runtime.
+2. `_Funcify` forward transform treated `torch.exp(x)` as a method call
+   on the torch module, rewriting to `torch.exp(torch, x)`.
+**Fix:** swapper now visits only function bodies; funcify guards module
+receivers in both `eligible` and `visit_Call`. Validation: undefined
+rejections 8/12 -> 0/35, gate rate 17% -> 40% end-to-end.
+**Also fixed:** literal perturbation of zero constants was a guaranteed
+no-op (0.0 x factor); now additive nudge.
+**Lesson:** AST mutations need def-time vs runtime evaluation-context
+awareness. Compile-validity is not execution-validity — the gate only
+catches undefined names incidentally.
