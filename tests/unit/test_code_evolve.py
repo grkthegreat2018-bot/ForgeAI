@@ -1896,3 +1896,40 @@ def test_metric_deltas_ignores_small_moves_and_missing_keys():
     assert out["regressions"] == []
     assert out["repairs"] == []
     assert "extra" not in out["keys"]  # not shared - skipped
+
+
+def test_dup_rescue_contract(target_file, tmp_path):
+    # Mechanism contract: _dup_rescue returns either None (mutator has no
+    # traction on this program) or a variant that compiles, differs from
+    # the input, and keeps every required name. Traction itself is
+    # limited by mutator op coverage — measured overnight 2026-12-31:
+    # ops are torch/numpy-kernel-shaped, plain-python programs rarely
+    # mutate. Zero-cost either way.
+    cfg = _ce(target_file, tmp_path)
+    ce = CodeEvolve(cfg, propose_fn=_Scripted([]))
+    knobbed = ("def fast_sum(xs):\n    scale = 2.5\n    t = 0.0\n"
+               "    for x in xs:\n        t = t + x * scale\n    return t\n")
+    outcomes = [ce._dup_rescue(knobbed) for _ in range(6)]
+    for out in outcomes:
+        if out is None:
+            continue
+        assert out.strip() != knobbed.strip()
+        compile(out, "<t>", "exec")
+        assert "def fast_sum" in out
+
+
+def test_degenerate_not_labeled_dup(target_file, tmp_path):
+    # A program missing the required def is a contract failure even when
+    # its hash repeats — stage precedence must not call it a dup.
+    import sqlite3
+    nodef = "def helper(xs):\n    return xs\n"
+    prop = _Scripted([nodef, nodef])
+    cfg = _ce(target_file, tmp_path)
+    cfg.patience = 4
+    CodeEvolve(cfg, propose_fn=prop).run()
+    con = sqlite3.connect(cfg.db_path)
+    rows = con.execute(
+        "SELECT stage, COUNT(*) FROM code_programs GROUP BY stage").fetchall()
+    stages = dict(rows)
+    assert stages.get("dup", 0) == 0, f"degenerate mislabeled as dup: {stages}"
+    assert stages.get("missing", 0) >= 1, f"missing stage absent: {stages}"

@@ -3293,6 +3293,40 @@ class CodeEvolve:
             return None
         return out
 
+    def _dup_rescue(self, code: str) -> str | None:
+        """Try to turn a duplicate program into a novel variant with the
+        deterministic mutator (no LLM tokens). Returns mutated source that
+        compiles and keeps every required name, or None. Two attempts —
+        mutator ops can no-op on programs that lack their pattern."""
+        if not self.target.required:
+            return None
+        mut = getattr(self, "_dup_mut", None)
+        if mut is None:
+            try:
+                mut = Mutator(seed=self.cfg.seed + 7919, db=self.db,
+                              tag_sig=self._tag_sig())
+            except Exception:
+                return None
+            self._dup_mut = mut
+        fenced = "```python\n" + code.strip() + "\n```"
+        for _ in range(2):
+            try:
+                variant = mut(fenced)
+            except Exception:
+                return None
+            if not variant or variant.strip() == code.strip():
+                continue
+            try:
+                compile(variant, "<duprescue>", "exec")
+            except SyntaxError:
+                continue
+            if all(re.search(rf"\bdef\s+{re.escape(n)}\b", variant)
+                   or re.search(rf"\bclass\s+{re.escape(n)}\b", variant)
+                   or re.search(rf"^{re.escape(n)}\s*=", variant, re.M)
+                   for n in self.target.required):
+                return variant
+        return None
+
     def _gate(self, code: str, island: int, prompt: str,
               parent_h: str | None):
         """Free gates — returns evaluable tuple or None (rejected +
@@ -3469,10 +3503,32 @@ class CodeEvolve:
                 code = repaired
                 undefined = False
         ch = _norm_hash(code)
+        if (ch in self._seen and not missing and not incomplete
+                and not undefined):
+            # Dup of a valid program: before burning an LLM repair call,
+            # try the deterministic mutator — free diversity injection.
+            # Measured overnight 2026-12-31: 41k/55k candidates are dups
+            # (~75%), and large-program regenerations dominate. Each
+            # rescued variant is structurally novel by construction, so
+            # it breaks the dup -> repair -> dup regeneration cycle at
+            # zero LLM cost.
+            variant = self._dup_rescue(code)
+            if variant is not None:
+                vh = _norm_hash(variant)
+                if vh not in self._seen:
+                    code, ch = variant, vh
+                    self._stage("dup_rescued")
         if missing or incomplete or undefined or ch in self._seen:
-            stage = ("dup" if ch in self._seen
+            # Contract failures take precedence over dup: a degenerate
+            # program (empty/stub) was never a valid "approach", so
+            # labeling it dup both corrupts the dup-rate accounting and
+            # misroutes the repair detail. Measured overnight 2026-12-31:
+            # the empty-program hash alone was re-generated 6,863 times
+            # and counted as dup because an empty seed had entered _seen.
+            stage = ("missing" if missing
                      else "incomplete" if incomplete
-                     else "undefined" if undefined else "missing")
+                     else "undefined" if undefined
+                     else "dup")
             self._stage(stage)
             self._log_program(code, island, self._eval_n, ch,
                               {"stage": stage}, -1e9, prompt=prompt)

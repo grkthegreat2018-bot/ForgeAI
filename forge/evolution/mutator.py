@@ -322,13 +322,20 @@ class _LiteralPerturb(ast.NodeTransformer):
             if self._idx != self.site:
                 return node
             self.done = True
-            factor = float(self.rng.choice([0.1, 0.5, 2.0, 10.0]))
-            return ast.Constant(value=node.value * factor)
+            return ast.Constant(value=self._perturb_value(node.value))
         if self.rng.random() < 0.4:
             self.done = True
-            factor = float(self.rng.choice([0.1, 0.5, 2.0, 10.0]))
-            return ast.Constant(value=node.value * factor)
+            return ast.Constant(value=self._perturb_value(node.value))
         return node
+
+    def _perturb_value(self, value: float) -> float:
+        # Multiplicative perturbation of a zero constant is always a
+        # no-op — and zeros are the most common knob initializers
+        # (accumulators, eps starts). Additive nudge for zeros instead.
+        if value == 0.0:
+            return float(self.rng.choice([1e-8, 1e-6, 1e-4, 1e-2]))
+        factor = float(self.rng.choice([0.1, 0.5, 2.0, 10.0]))
+        return value * factor
 
     def visit_Assign(self, node: ast.Assign):
         node.value = self._nudge(node.value)
