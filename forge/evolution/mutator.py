@@ -268,14 +268,22 @@ class _Funcify(ast.NodeTransformer):
         f = node.func
         if to_func:
             return (isinstance(f, ast.Attribute)
-                    and f.attr in _FUNCIFY and bool(node.args))
+                    and f.attr in _FUNCIFY and bool(node.args)
+                    and not (isinstance(f.value, ast.Name)
+                             and f.value.id in ("torch", "np", "numpy", "tf")))
         return _is_torch_call(node, _FUNCIFY) and bool(node.args)
 
     def visit_Call(self, node: ast.Call):
         self.generic_visit(node)
         f = node.func
         if self.to_func and isinstance(f, ast.Attribute) \
-                and f.attr in _FUNCIFY and node.args:
+                and f.attr in _FUNCIFY and node.args \
+                and not (isinstance(f.value, ast.Name)
+                         and f.value.id in ("torch", "np", "numpy", "tf")):
+            # Module-level calls (torch.exp(x)) are already in functional
+            # form — without the module guard the forward transform turns
+            # them into torch.exp(torch, x), a guaranteed runtime failure.
+            # Measured overnight 2026-12-31 in the mutator probe.
             if self.site is not None:
                 self._idx += 1
                 if self._idx != self.site:
@@ -514,6 +522,17 @@ class _AttrSwap(ast.NodeTransformer):
         self.key = key
         self.alias = alias
         self.n = 0
+
+    def visit_FunctionDef(self, node: ast.FunctionDef):
+        # Only the body may be rewritten: annotations, decorators and
+        # default args are evaluated at def time, BEFORE the alias
+        # binding at body top exists — swapping there produces
+        # undefined-name programs (measured in production overnight
+        # 2026-12-31: 8/12 mutator proposals rejected 'undefined',
+        # e.g. `def fast_softmax(x: _lb0)` from a torch.Tensor
+        # annotation swap).
+        node.body = [self.visit(s) for s in node.body]
+        return node
 
     def visit_Attribute(self, node: ast.Attribute):
         self.generic_visit(node)
