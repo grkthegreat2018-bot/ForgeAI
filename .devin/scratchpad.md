@@ -5092,3 +5092,27 @@ project (D:\windsurf\VerdantTweaks) � not part of this repo's chain.
   delta_mean -0.96 — mutator quality round needed. EXP18b improvement
   +24.5% is SUSPECT (0.0539 -> 0.0535 is 0.7% — z-score inflation or
   bench noise exploitation; needs honest recheck before citing).
+
+
+## ~09:00 checkpoint — RSI round 2 complete
+- mutator: +expr_reuse +invariant_hoist ops (both genuine mechanical wins),
+  fix_missing_locations crash fix, deep_pure recursive purity
+- contamination discovery: pre-fix corrupted rows circulated via resume
+  (rows 4-24 ingested unchecked); fixed with _def_time_undefined quarantine
+- validation: undefined rejections 83% -> 0% on fresh DB
+- improvement_pct sign audit CLOSED (correct as-written)
+- RUNNING: control arm ~60% (chain: compare next), queue watcher armed
+  for t4b/exp13/exp14 after
+- commits: b30929a expr_reuse, 5a47761 quarantine, 1b36041 invariant_hoist
+
+
+## ~09:25 checkpoint — compare pipeline hardened
+- exp16_compare.py fixed: EXP16_ROW nested-JSON extraction (regex cant),
+  UTF-16 PowerShell-redirect encoding detection, HF_HUB_OFFLINE for
+  tokenizer load. Verified extraction against real logs.
+- C: disk hygiene: removed 3.8GB redundant HF cache residue from
+  ~/.cache/huggingface (partial OLMoE duplicate of complete D: copy)
+- shuffled packing running (packed_stream_shuf.bin) — fixes EXP17s
+  document-order skew for future data experiments
+- queue watcher verified: gpu_busy detection correct
+- control ~step 25k/30k — completion + compare + queue in next 15-25min

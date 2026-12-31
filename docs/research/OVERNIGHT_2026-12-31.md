@@ -549,3 +549,65 @@ generation quality; data-composition iteration is comparative anyway.
 - PowerShell redirects write UTF-16LE — log parsers must detect encoding.
 - Shuffled token pack (packed_stream_shuf.bin) written — fixes EXP17's
   document-order tail skew for future data experiments.
+
+
+## EXP13 — SC-Orthogonal penalty: POSITIVE for generalization (10:07)
+
+3 arms x 800 steps (d384/L6, bf16-CE, same data/seed), held-out eval on
+the stream's final 1M tokens (excluded from training sampling):
+
+| arm | train loss | held-out loss |
+|---|---|---|
+| baseline | 4.736 | 6.8525 |
+| sc_ortho 0.01 | **4.699** | **6.7635** |
+| sc_ortho 0.1 | 4.730 | 6.8341 |
+
+sc_0.01 improves BOTH train and held-out loss — the state/constraint
+orthogonality penalty is a free win at 0.01 weight in this regime.
+0.1 over-regularizes slightly (still better than baseline on both).
+Caveat: held-out uses the document-ordered tail (compositionally skewed
+— pack1 tail is chat/prose vs reasoning/code bulk) but the comparison
+across arms is apples-to-apples. The Arcade-3B generalization claim
+reproduces at 35M scale. Cheap to adopt: --sc-ortho 0.01 flag, no arch
+change, no throughput cost measurable.
+
+## Interruptible training infrastructure (10:15)
+
+pretrain_scratch.py now supports --ckpt-every N (rolling atomic checkpoint:
+weights+optimizer+step+tokens, tmp+replace) and --resume (restores all
+state; reproduces post-growth architecture deterministically before
+loading weights). Verified end-to-end: kill at step 10/15, resume
+continues 11->30 with loss descending. ~450MB per ckpt for the 31M
+test model (weights+AdamW state), ~2s write to D: — negligible at
+ckpt-every 500. Adopt for any run >5 min.
+
+
+## EXP14 — growth timing sweep: SCALE-DEPENDENT REVERSAL of the EXP16 verdict (10:14)
+
+1200 steps (9.8M tokens, ~2 tok/param at final size), d384, growth L4->L6:
+
+| arm | final loss | wall min | tok/s |
+|---|---|---|---|
+| grow @25% | **4.527** | 1.49 | 112.9k |
+| grow @50% | 4.532 | 1.45 | 115.9k |
+| grow @75% | 4.540 | 1.40 | 119.9k |
+| never grow L4 | 4.565 | 1.36 | 123.4k |
+| always L6 fixed | 4.656 | 1.52 | 110.4k |
+
+**At small scale growth is the BEST arm** — all growth timings beat both
+controls, and always-L6 (the EXP16 flagship winner!) is the WORST arm by
+0.09+ nats. Combined with EXP16 (fixed depth wins at 30k steps / 5
+tok/param), the verdict is scale-dependent:
+
+- Short/small runs (<=2-3 tok/param): growth wins — the easy-landscape
+  curriculum benefit dominates; earlier growth slightly better than late
+- Long/large runs (~5 tok/param): fixed depth wins — total
+  capacity-time at full LR dominates; the output-head-bound regime
+  shrinks the growth wall-clock saving to ~4% while grown layers lose
+  training time
+
+Also: never_L4 beats always_L6 at small scale — in data-bound regimes
+fewer params simply train faster. Practical rule for the sub-hour
+iteration workflow: use growth for <=15 min probes, fixed depth for the
+full-scale runs. Optimizer-state carry confirmed working in all growth
+arms ('registered 22 new params').
