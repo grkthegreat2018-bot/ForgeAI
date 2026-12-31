@@ -514,3 +514,38 @@ iteration loop (the primary use case) all comparisons are fixed-
 architecture anyway, so this changes nothing there.
 
 Control checkpoint: research/checkpoints/flagship_control.safetensors.
+
+
+## T4b COMPLETE — OLMoE expert prediction validated (04:45)
+
+Linear probes on hidden states predict top-2 expert routing in
+OLMoE-1B-7B (64 experts, 16 layers, 768 tokens):
+- **k=0 (same layer): 70.5% probe vs 23.9% prior** (random 6.2%)
+- **k=1 (one layer ahead): 69.0%** vs 24.6% prior
+- **k=2 (two layers ahead): 67.9%** vs 24.9% prior
+
+Expert routing is highly predictable from hidden states even TWO layers
+in advance — the Speculating-Experts prefetch design is viable on this
+hardware: a small predictor can issue PCIe prefetches for next-layer
+experts ~2 layer-compute-times before the router decides, hiding most
+of the 51.7GB/s pinned-transfer latency. Per-layer pattern: k0 accuracy
+climbs with depth (28% at L0 -> 77% at L7+), meaning deeper layers are
+more predictable — prefetch accuracy improves exactly where the offload
+pressure is highest. Probe itself is a linear map — negligible cost.
+
+## Generation samples — both flagship arms (for the record)
+
+Both models produce repetitive-loop text (expected: 50M params, 248M
+tokens, single epoch). Control sample is marginally more structured
+(comment-style repetition vs token-level gibberish) but neither is
+coherent — the loss gap (2.32 vs 2.42) does not manifest visibly in
+greedy samples at this scale. These validate training efficiency, not
+generation quality; data-composition iteration is comparative anyway.
+
+## Infrastructure fixes this block
+- HF cache corruption root-caused: Windows symlink privilege (WinError
+  1314) + cross-drive cache move breaking links. Fix: local_dir
+  download mode bypasses symlink layout; documented in FAILURE_CATALOG.
+- PowerShell redirects write UTF-16LE — log parsers must detect encoding.
+- Shuffled token pack (packed_stream_shuf.bin) written — fixes EXP17's
+  document-order tail skew for future data experiments.
