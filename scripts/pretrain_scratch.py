@@ -37,11 +37,12 @@ sys.path.insert(0, str(ROOT))
 def load_token_stream(data_dir: str, eos: int = 65535) -> np.ndarray:
     """Load packed_stream.bin if present (single sequential file — the SMR-safe
     format), else concatenate .ids.npy shards (slow: many tiny random reads)."""
-    packed = Path('research/data/packed_stream.bin')
-    if packed.exists():
-        a = np.fromfile(packed, dtype=np.uint32)
-        print(f"token stream: {len(a) / 1e6:.1f}M tokens from packed_stream.bin")
-        return a.astype(np.int32)
+    for name in ('packed_stream_all.bin', 'packed_stream.bin'):
+        packed = Path('research/data') / name
+        if packed.exists():
+            a = np.fromfile(packed, dtype=np.uint32)
+            print(f"token stream: {len(a) / 1e6:.1f}M tokens from {name}")
+            return a.astype(np.int32)
     shards = sorted(Path(data_dir).rglob('*.ids.npy'))
     if not shards:
         raise SystemExit(f"no .ids.npy shards under {data_dir}")
@@ -102,6 +103,8 @@ def main():
     ap.add_argument('--grow-ffn', type=float, default=0.0)
     ap.add_argument('--max-time-minutes', type=float, default=0, help='hard cap, 0=off')
     ap.add_argument('--ce-dtype', default='fp32', choices=['fp32', 'bf16'])
+    ap.add_argument('--sc-ortho', type=float, default=0.0,
+                    help='SC-Orthogonal penalty weight (0=off, try 0.01)')
     ap.add_argument('--save', default='')
     ap.add_argument('--log-every', type=int, default=20)
     ap.add_argument('--seed', type=int, default=0)
@@ -133,6 +136,11 @@ def main():
         return torch.optim.AdamW(m.parameters(), lr=args.lr, betas=(0.9, 0.95), fused=True)
 
     opt = make_opt(model)
+    sco = None
+    if args.sc_ortho > 0:
+        from forge.training.sc_orthogonal import SCOrthogonalHook
+        sco = SCOrthogonalHook(model, weight=args.sc_ortho)
+        print(f"sc-orthogonal penalty on, weight {args.sc_ortho}")
     model.train()
 
     def sample_batch(bs):
@@ -177,10 +185,14 @@ def main():
                 # internally; empirical quality check in OVERNIGHT findings.
                 loss = nn.functional.cross_entropy(
                     logits.reshape(-1, logits.shape[-1]), yb.reshape(-1))
+        if sco is not None:
+            loss = loss + sco.penalty()
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
         losses.append(loss.item())
+        if sco is not None:
+            sco.clear()
         tokens_total += args.batch_size * args.seq_len
         tok_since_log += args.batch_size * args.seq_len
 

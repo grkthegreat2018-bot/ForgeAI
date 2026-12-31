@@ -149,7 +149,14 @@ def grow_model_depth(model: nn.Module, n_new_layers: int) -> list[int]:
     Returns insertion positions."""
     n = len(model.blocks)
     positions = sorted(set(round(i * (n - 1) / max(n_new_layers, 1)) for i in range(n_new_layers)))
-    return insert_identity_blocks(model, positions)
+    result = insert_identity_blocks(model, positions)
+    # ConfigurableResearchLLM caches per-layer device placement on first
+    # forward — the cache is sized to the pre-growth layer count and must be
+    # invalidated so it rebuilds for the new depth.
+    for attr in ('_block_devices', '_embed_device', '_ln_f_device'):
+        if getattr(model, attr, None) is not None:
+            setattr(model, attr, None)
+    return result
 
 
 def grow_model_ffn(model: nn.Module, frac: float = 0.5) -> None:

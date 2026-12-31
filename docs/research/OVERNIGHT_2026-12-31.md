@@ -77,3 +77,76 @@ Growth schedule alternative: 8-12M for first half of tokens then grow to 30M (~1
 Gaps found: no tok/s instrumentation in sft_train, no Net2Net growth key, no 30-250M
 dense preset, local pretrain corpus unverified, compile-on-Windows unmeasured.
 Next: EXP5 measures the actual 5070 throughput ceiling.
+
+
+## Batch 2 — scratch pretraining pipeline + growth validation (~01:00-02:00)
+
+### Data infrastructure
+- **packed_stream.bin**: 240.1M tokens packed in 2.8 min from local jsonl SFT
+  corpora (openthoughts/magicoder/openr1/metamath/openhermes/tulu3/dolphin/
+  codeforces mix), LFM2-350M tokenizer (vocab 65536). Single sequential file
+  — SMR-safe. The tok_cache shard format (154k tiny files) is an anti-pattern
+  on the USB SMR drive: ~38 files/s random open = 68 min just to enumerate.
+  Pack-once pattern mandatory for any shard cache on D:.
+- Vocab check: 3% of tokens exceed id 32768 — cannot truncate vocab.
+
+### scripts/pretrain_scratch.py validated (new driver)
+- d384/L6/bs8/seq1024: loss 9->4.49 in 1500 steps/3.4min, 63.5k tok/s, MFU 0.19.
+- 34.6M params total but ~25M is the vocab-65536 embedding+head — non-embed ~10M.
+  Large-vocab small models are OUTPUT-HEAD-BOUND: head matmul dominates FLOPs.
+
+### EXP10 — bf16-native CE vs fp32 CE (quality+speed)
+- fp32 bs8: 57.3k tok/s avg, final loss 5.422 @300 steps. Peak VRAM 10.1GB
+  (the fp32 logits cast + fp32 backward grad = 4-5GB transient).
+- bf16 bs8: **92.5k tok/s (1.6x faster)**, final loss 5.469 (+0.05 nats),
+  VRAM 3.3GB. fp32 cast is memory-bandwidth traffic, not compute — dropping
+  it is pure win for iteration speed.
+- bs16 fp32: WDDM paging collapse to 5.3k tok/s at 17.9GB peak. The cliff
+  is real: never exceed ~11GB physical.
+- Trajectory quality fp32-vs-bf16 noise-level close over 300 steps.
+  Verdict: bf16 CE default for iteration; fp32 for final quality runs.
+- NEGATIVE: chunked-CE-with-per-chunk-backward is mathematically wrong here
+  (body backward re-traverses per chunk through the slice-scatter). Reverted.
+  Real fix would be fused CE kernels (Liger) — not installed.
+
+### Growth on the real model class — integration bug found+fixed
+- ConfigurableResearchLLM caches _block_devices on first forward, sized to
+  pre-growth depth — growth.py now invalidates the cache. Bit-exactness
+  verified on real ModularBlock: depth diff exactly 0.0, ffn diff 1.2e-6.
+- Block internals confirmed: attn.out_proj, ffn.w_gate/w_up/w_down — growth
+  name fallbacks aligned.
+
+### EXP8 — non-LLM handoff first prototype shipped (committed 1009b82)
+- SharedCheckerModel exact-match fast path: ForgeEvolve passes ground truth
+  in requirements; exact/IO match short-circuits to 100.0 with zero LLM cost.
+  Strict improvement: the judge is random-init, so scoring previously fell to
+  keyword heuristics in ALL cases. Numeric-aware (42 vs 42.0), positive-only
+  (mismatches still get partial-credit judging).
+- **Bug fixed**: engine.py submitted checker.check(req_dict) but check()
+  takes (question, answer, requirements) — TypeError swallowed by merge-loop
+  except, so checker_score NEVER populated. Silent total failure of the
+  LLM-judge path. Fixed contract + regression tests.
+- 42/42 checker tests pass.
+
+### EXP3 verdict — suffix spec-decode on real workloads
+- rep_code 1.26x, rag_quote 1.05x, agentic_json 1.06x, novel 1.00x.
+- BUT costs +3GB VRAM (7.44 vs 4.45) — spec verification path allocates heavy.
+  Verdict: marginal; keep optional. Acceptance-rate instrumentation missing.
+
+
+### EXP8 — non-LLM handoff measurements (evolve DB probe + repair probe)
+- forge_evolve.db: 54,814 candidates. ok rate 7.7%. stage dist: dup 41,310
+  (75%!), gen 4,948, done 4,189, test 2,391, syntax 420.
+- **THE volume problem is duplicates, not failures**: 75% of all LLM-proposed
+  candidates are duplicates of already-tried code — generation cost paid then
+  discarded at the cheap gate. Highest-value handoff target: proposal
+  diversity (mutator-first rebalancing, batch diversity pressure), not repair.
+- Of non-dup failures: ~50% parse-fail, mostly unmatched-bracket STRUCTURAL
+  corruption (mid-generation breakdown), not cosmetic errors.
+- EXP8b NEGATIVE: naive AST repair salvages only 1.61% of parse failures.
+  Cutting tails/closing brackets rarely yields valid programs — damage is
+  deep in structure. Dead end documented; do not retry naive repair.
+- PREVENTION path exists: forge/engine/structured/xgrammar.py — grammar-
+  constrained decoding already in engine. Routing proposer generation
+  through Python-ish grammar constraints is the correct investment.
+- Shipped earlier tonight: exact-match checker fast path (1009b82).
