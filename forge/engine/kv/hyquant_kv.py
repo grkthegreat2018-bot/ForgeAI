@@ -148,7 +148,7 @@ class HyQuantKVCache(KVCacheStrategy):
         scales = x.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8).to(torch.float16)
         x_norm = (x / scales.to(x.dtype)).clamp(-1, 1)
         # 4 levels: {-1, 0, 0.5, 1} → indices {0, 1, 2, 3}
-        levels = torch.tensor([-1.0, 0.0, 0.5, 1.0], device=x.device, dtype=x.dtype)
+        levels = torch.tensor([-0.6, -0.15, 0.15, 0.6], device=x.device, dtype=x.dtype)
         # For each value, find nearest level
         x_exp = x_norm.unsqueeze(-1)  # (..., head_dim, 1)
         dist = (x_exp - levels.unsqueeze(0).unsqueeze(0)).abs()
@@ -168,7 +168,7 @@ class HyQuantKVCache(KVCacheStrategy):
     def _dequantize_2bit(self, packed: torch.Tensor, scales: torch.Tensor,
                          head_dim: int, mean: torch.Tensor | None = None) -> torch.Tensor:
         """Dequantize 2-bit packed tensor back to bf16."""
-        levels = torch.tensor([-1.0, 0.0, 0.5, 1.0], device=packed.device,
+        levels = torch.tensor([-0.6, -0.15, 0.15, 0.6], device=packed.device,
                               dtype=torch.bfloat16)
         # Unpack: 4 values per byte, 2 bits each
         i0 = (packed & 0x03).long()
