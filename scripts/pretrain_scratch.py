@@ -27,6 +27,7 @@ import time
 from pathlib import Path
 
 import numpy as np
+import os
 import torch
 import torch.nn as nn
 
@@ -183,6 +184,10 @@ def main():
                     help='reserve this many tail tokens from sampling (clean eval)')
     ap.add_argument('--log-every', type=int, default=20)
     ap.add_argument('--seed', type=int, default=0)
+    ap.add_argument('--ckpt-every', type=int, default=0,
+                    help='rolling checkpoint every N steps to <save>.ckpt (0=off)')
+    ap.add_argument('--resume', action='store_true',
+                    help='resume from <save>.ckpt if present (weights+optimizer+step)')
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -220,6 +225,34 @@ def main():
         return torch.optim.AdamW(m.parameters(), lr=args.lr, betas=(0.9, 0.95), fused=True)
 
     opt = make_opt(model)
+
+    # --- crash-resume: restore weights/optimizer/step from rolling ckpt ---
+    ckpt_path = (args.save + '.ckpt') if args.save else ''
+    start_step = 0
+    resume_state = None
+    if args.resume and ckpt_path and os.path.exists(ckpt_path):
+        resume_state = torch.load(ckpt_path, map_location='cpu', weights_only=False)
+        start_step = int(resume_state.get('step', 0))
+        # reproduce architecture deterministically: if the ckpt was taken
+        # post-growth, apply the same growth events BEFORE loading weights
+        if (args.grow_at_step and start_step >= args.grow_at_step
+                and len(model.blocks) < resume_state.get('n_layers', len(model.blocks))):
+            from forge.model.growth import grow_model_depth, grow_model_ffn
+            if args.grow_depth:
+                grow_model_depth(model, args.grow_depth)
+            if args.grow_ffn > 0:
+                grow_model_ffn(model, args.grow_ffn)
+            model = model.to(dev)
+            opt = make_opt(model)
+        model.load_state_dict(resume_state['model'], strict=False)
+        try:
+            opts = opt.opts if isinstance(opt, _MultiOpt) else [opt]
+            for o, osd in zip(opts, resume_state.get('opt', [])):
+                o.load_state_dict(osd)
+        except Exception as e:
+            print(f'[resume] optimizer state not restored ({e}); momentum reset')
+        print(f"[resume] from step {start_step}, loss {resume_state.get('loss', 0):.3f}")
+
     sco = None
     if args.sc_ortho > 0:
         from forge.training.sc_orthogonal import SCOrthogonalHook
@@ -255,11 +288,11 @@ def main():
         seq = stream_cpu[idx].long().to(dev, non_blocking=True)
         return seq[:, :-1], seq[:, 1:]
 
-    grown = False
+    grown = bool(start_step and args.grow_at_step and start_step >= args.grow_at_step)
     tok_since_log, t_log = 0, time.time()
     losses = []
-    tokens_total = 0
-    step = 0
+    tokens_total = int(resume_state.get('tokens_total', 0)) if resume_state else 0
+    step = start_step
     while step < args.steps:
         step += 1
         if args.lr_schedule:
@@ -340,6 +373,23 @@ def main():
             sco.clear()
         tokens_total += args.batch_size * args.seq_len
         tok_since_log += args.batch_size * args.seq_len
+
+        # rolling crash-checkpoint: weights + optimizer + progress, atomic replace
+        if args.ckpt_every and ckpt_path and step % args.ckpt_every == 0:
+            try:
+                opts = opt.opts if isinstance(opt, _MultiOpt) else [opt]
+                payload = {
+                    'model': {k: v.detach().cpu() for k, v in model.state_dict().items()},
+                    'opt': [o.state_dict() for o in opts],
+                    'step': step, 'tokens_total': tokens_total,
+                    'loss': sum(losses[-50:]) / max(1, len(losses[-50:])),
+                    'n_layers': len(model.blocks),
+                }
+                tmp = ckpt_path + '.tmp'
+                torch.save(payload, tmp)
+                os.replace(tmp, ckpt_path)
+            except Exception as e:
+                print(f'[ckpt] save failed ({e}) — training continues')
 
         if step % args.log_every == 0:
             dt = time.time() - t_log
