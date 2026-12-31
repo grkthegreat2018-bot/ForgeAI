@@ -2140,6 +2140,125 @@ def _seed_signature(seed: str, name: str) -> str:
     return seed[i:i + 80].split("\n")[0]
 
 
+def _def_time_undefined(code: str) -> set[str]:
+    """Names loaded in def-time positions (annotations, defaults,
+    decorators, module-level expressions) that nothing at module scope
+    defines. Static approximation of exec — a program carrying these
+    CANNOT run at all, so any stored row matching is corruption debris
+    regardless of its recorded stage. Measured overnight 2026-12-31:
+    pre-fix mutator output (`def f(x: _lb0)` — annotation rewritten to a
+    body-local alias) held ok=1 rows that re-entered elite pools on
+    resume and kept cross-contaminating fresh generations; rows past the
+    re-gated top-3 were ingested unchecked. Order-free like the gate's
+    scan — forward refs in def-time positions are a small accepted
+    false-negative class."""
+    import ast as _ast
+    import builtins as _bl
+    try:
+        tree = _ast.parse(code)
+    except SyntaxError:
+        return set()
+    defined = set(dir(_bl)) | {
+        "__name__", "__file__", "__doc__", "__builtins__"}
+    loads: list = []
+
+    def _targets(t):
+        for n in _ast.walk(t):
+            if isinstance(n, _ast.Name):
+                defined.add(n.id)
+
+    def _scan(stmts):
+        for node in stmts:
+            if isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
+                defined.add(node.name)
+                for d in node.args.defaults + node.args.kw_defaults:
+                    if d is not None:
+                        loads.append(d)
+                loads.extend(node.decorator_list)
+                loads.extend(
+                    a.annotation for a in
+                    node.args.args + node.args.kwonlyargs
+                    + [node.args.vararg, node.args.kwarg]
+                    if a is not None and a.annotation is not None)
+                if node.returns is not None:
+                    loads.append(node.returns)
+            elif isinstance(node, _ast.ClassDef):
+                defined.add(node.name)
+                loads.extend(node.bases)
+                loads.extend(k.value for k in node.keywords)
+                loads.extend(node.decorator_list)
+                _scan(node.body)
+            elif isinstance(node, _ast.Assign):
+                loads.append(node.value)
+                for t in node.targets:
+                    _targets(t)
+            elif isinstance(node, _ast.AnnAssign):
+                if node.value is not None:
+                    loads.append(node.value)
+                _targets(node.target)
+            elif isinstance(node, _ast.AugAssign):
+                loads.append(node.value)
+                _targets(node.target)
+            elif isinstance(node, _ast.Import):
+                for a in node.names:
+                    defined.add((a.asname or a.name).split(".")[0])
+            elif isinstance(node, _ast.ImportFrom):
+                for a in node.names:
+                    defined.add(a.asname or a.name)
+            elif isinstance(node, (_ast.For, _ast.AsyncFor)):
+                _targets(node.target)
+                loads.append(node.iter)
+                _scan(node.body)
+                _scan(node.orelse)
+            elif isinstance(node, (_ast.With, _ast.AsyncWith)):
+                for item in node.items:
+                    loads.append(item.context_expr)
+                    if item.optional_vars is not None:
+                        _targets(item.optional_vars)
+                _scan(node.body)
+            elif isinstance(node, (_ast.If, _ast.While)):
+                loads.append(node.test)
+                _scan(node.body)
+                _scan(node.orelse)
+            elif isinstance(node, _ast.Expr):
+                loads.append(node.value)
+            elif isinstance(node, (_ast.Try, _ast.TryStar)):
+                _scan(node.body)
+                _scan(node.orelse)
+                _scan(node.finalbody)
+                for h in node.handlers:
+                    if h.type is not None:
+                        loads.append(h.type)
+                    if h.name:
+                        defined.add(h.name)
+                    _scan(h.body)
+            elif isinstance(node, (_ast.Assert, _ast.Raise)):
+                for f in _ast.iter_child_nodes(node):
+                    loads.append(f)
+            elif isinstance(node, (_ast.Return, _ast.Delete,
+                                   _ast.Global, _ast.Nonlocal,
+                                   _ast.Pass, _ast.Break,
+                                   _ast.Continue)):
+                pass
+            else:
+                _scan(list(_ast.iter_child_nodes(node)))
+
+    _scan(tree.body)
+    undef: set[str] = set()
+    queue = list(loads)
+    while queue:
+        n = queue.pop()
+        if isinstance(n, _ast.Name):
+            if isinstance(n.ctx, _ast.Load) and n.id not in defined:
+                undef.add(n.id)
+        elif isinstance(n, (_ast.FunctionDef, _ast.AsyncFunctionDef,
+                            _ast.Lambda, _ast.ClassDef)):
+            continue
+        else:
+            queue.extend(_ast.iter_child_nodes(n))
+    return undef
+
+
 def _norm_hash(code: str) -> str:
     """Dedup hash on semantic content (comments/whitespace stripped)."""
     try:
@@ -2977,6 +3096,15 @@ class CodeEvolve:
             # re-measures can still beat the seed.
         for i, (code, _mj, score, h) in enumerate(rows):
             if (h or _norm_hash(code)) in gated:
+                continue
+            if _def_time_undefined(code):
+                # Corruption debris: only the top-3 resume rows are
+                # re-gated through eval, so rows 4-24 historically
+                # entered elite pools unchecked — and a stored ok=1 row
+                # that cannot even exec (pre-fix `_lb0`-annotation
+                # mutator output, measured overnight 2026-12-31) kept
+                # cross-contaminating fresh generations as parent and
+                # crossover donor. Static reject is ~0ms vs the eval.
                 continue
             self._push_elite(i % self.cfg.islands, code,
                              float(score), h or _norm_hash(code))
