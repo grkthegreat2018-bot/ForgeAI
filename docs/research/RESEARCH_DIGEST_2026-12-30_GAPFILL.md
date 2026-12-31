@@ -784,7 +784,33 @@ K reconstruction 4× better at layer 0, 1.4× at layer 12. V unaffected (mean of
 1. **Append-time window classification never triggers low-precision in streaming decode** — any newly appended token satisfies `pos >= seq_len - window` at append time, so EVERYTHING lands in the bf16 high-precision cache and compression never engages. Needs a re-classification/eviction pass once tokens age out of the window.
 2. Asymmetric 2-bit level set {-1, 0, +0.5, +1} (no -0.5) — systematic positive bias in reconstruction.
 
-### K.5 Process notes
+
+### K.5 T12-T14: LFM3 production side-by-side (single-stream, greedy, RTX 5070)
+
+Same checkpoint (lfm3_1p7b_cc), same prompts, engine feature flags off vs full
+production stack (compile + breakable CUDA graph + block fusion + adaptive/suffix
+spec + faser + lookahead gate + hotprefix + pod attention + hybrid prefill):
+
+| Config | Load | VRAM peak | Short ctx tok/s | ~2k ctx tok/s |
+|---|---|---|---|---|
+| bare (all off) | 2.6s | 4.45 GB | 83.1 | 78.8 |
+| full stack | 150.6s | 9.03 GB | **199.8** (2.40x) | **129.2** (1.64x) |
+| auto_activate default | 235.2s | 9.02 GB | 199.6 | - |
+
+Correctness (T13/T14): compile-only and spec-only configs each reproduce bare
+greedy output bit-for-bit on the test prompt. The full stack diverges from the
+first token (coherent but different continuation) - culprit is one of the
+prefill-path features (hotprefix / pod_attention / hybrid_prefill / faser /
+lookahead) or a compile+spec interaction, NOT compile or spec alone. Before
+trusting the full stack for evals: run a quality A/B. Interactive use: outputs
+are coherent; treat as fast-lossy not exact.
+
+Cost model: compile+graph capture ~2.5-4 min one-time per process; worth it
+beyond ~200 generated tokens at short ctx, ~500 at long ctx. VRAM doubles
+(4.5 -> 9.0 GB peak) - the full stack is NOT the right choice when running
+alongside training or a second model.
+
+### K.6 Process notes
 
 - Probe battery exposed: zombie pre-pause arxiv-pull processes competing for GPU/CPU (killed), venv python being a uv shim spawning a child interpreter (explains phantom "second python"), HF hub flaky network causing intermittent cache-miss errors despite complete caches, and one infinite-loop probe bug (t3). All documented in `.devin/probes/results2.log`.
 - **hyquant mean-offset fix is the top action item from this entire sweep** — it is a live quality bug in production code, confirmed with production-relevant tensors.

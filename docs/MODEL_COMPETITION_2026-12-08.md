@@ -233,3 +233,20 @@ Operational notes:
   pre-capture the widths it expects at activation time.
 - bf16 needs no quantization for LFM3 on 12GB (4.78GB total) — but int4
   is now faster at every batch width AND uses less weight memory.
+
+
+## Addendum 2026-12-30: single-stream interactive decode, feature-stack A/B
+
+Same checkpoint, greedy, RTX 5070 (T12-T14 probes, digest K.5):
+
+| Config | Load | Peak VRAM | Short-ctx tok/s | ~2k-ctx tok/s |
+|---|---|---|---|---|
+| bare (all engine features off) | 2.6s | 4.45 GB | 83.1 | 78.8 |
+| full stack / auto_activate | 150-235s | 9.0 GB | 199.8 (2.40x) | 129.2 (1.64x) |
+
+Correctness note: compile-only and spec-only each reproduce bare greedy output
+bit-for-bit; the full stack diverges from token 1 (coherent, different
+continuation). Culprit is a prefill-path feature (hotprefix/pod_attention/
+hybrid_prefill/faser/lookahead) or compile+spec interaction - unresolved.
+Treat full stack as fast-lossy until a quality A/B is run; do not use it for
+exact-reproduction evals.
