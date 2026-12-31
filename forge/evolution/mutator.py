@@ -689,6 +689,69 @@ class _ExprReuse(ast.NodeTransformer):
         return node
 
 
+class _InvariantHoist(ast.NodeTransformer):
+    """Loop-invariant motion: `for i in ...: name = <pure expr not
+    depending on i or anything assigned in the loop>` recomputes the
+    same value every iteration. The classic compiler optimization —
+    evaluate once before the loop into `_ihN`, assign the temp inside.
+
+    Conservative v1: only the RHS is hoisted; the assignment itself
+    stays in-loop (binding semantics identical even for zero-iteration
+    loops and post-loop uses). Pure namespace-call expressions only
+    (_deep_pure); any name in the expr that is assigned anywhere in the
+    loop — or IS the loop target — taints it. Uses the NodeTransformer
+    list-return splice: visit_For returns [hoist, loop] so the binding
+    lands in the loop's own parent block, correct for arbitrary nesting.
+    Rank-selects among eligible sites for enumeration, like _LocalsBind.
+    """
+
+    def __init__(self, rank: int = 0) -> None:
+        self.rank = rank
+        self.changed = False
+        self._n = 0
+        self._seen = 0
+        self._done = False
+
+    def visit_For(self, node: ast.For):
+        self.generic_visit(node)
+        if self._done:
+            return node
+        loop_assigned = _assigned_names(node)
+        for n in ast.walk(node.target):
+            if isinstance(n, ast.Name):
+                loop_assigned.add(n.id)
+        sites: list[ast.Assign] = []
+        for stmt in node.body:
+            if not (isinstance(stmt, ast.Assign)
+                    and len(stmt.targets) == 1
+                    and isinstance(stmt.targets[0], ast.Name)
+                    and _deep_pure(stmt.value)):
+                continue
+            names = {n.id for n in ast.walk(stmt.value)
+                     if isinstance(n, ast.Name)}
+            if names and all(nm not in loop_assigned for nm in names):
+                sites.append(stmt)
+        if not sites:
+            return node
+        if self._seen + len(sites) <= self.rank:
+            self._seen += len(sites)
+            return node
+        stmt = sites[self.rank - self._seen]
+        self._seen += len(sites)
+        self._done = True
+        existing = {_unparse(n) for n in ast.walk(node)
+                    if isinstance(n, ast.Name)}
+        alias = f"_ih{self._n}"
+        while alias in existing:
+            self._n += 1
+            alias = f"_ih{self._n}"
+        hoist = ast.Assign(targets=[ast.Name(id=alias, ctx=ast.Store())],
+                           value=stmt.value)
+        stmt.value = ast.Name(id=alias, ctx=ast.Load())
+        self.changed = True
+        return [hoist, node]
+
+
 class _WhileFor(ast.NodeTransformer):
     """i = lo; while i < hi: ...; i += step  ->  for i in range(lo,hi,step)
     Only fires on the strict counting pattern: no `continue`, no other
@@ -818,11 +881,12 @@ class Mutator:
 
     _OPS = ("sort_reuse", "hoist_ctor", "diff_swap", "masked_where",
             "funcify", "literal", "crossover", "arith_id", "set_member",
-            "locals_bind", "while_for", "expr_reuse")
+            "locals_bind", "while_for", "expr_reuse", "invariant_hoist")
     _BASE_W = {"sort_reuse": 3.0, "hoist_ctor": 3.0, "diff_swap": 1.0,
                "masked_where": 1.0, "funcify": 1.0, "literal": 0.5,
                "crossover": 1.5, "arith_id": 1.0, "set_member": 1.0,
-               "locals_bind": 2.0, "while_for": 1.0, "expr_reuse": 2.5}
+               "locals_bind": 2.0, "while_for": 1.0, "expr_reuse": 2.5,
+               "invariant_hoist": 2.5}
 
     def __init__(self, seed: int = 0, db=None, tag_sig: str = "") -> None:
         self.rng = np.random.default_rng(seed)
@@ -906,6 +970,7 @@ class Mutator:
                 t, _LocalsBind(self.rng)),
             "while_for": lambda t: self._apply(t, _WhileFor()),
             "expr_reuse": lambda t: self._apply(t, _ExprReuse()),
+            "invariant_hoist": lambda t: self._apply(t, _InvariantHoist()),
         }
         # Thompson sample each op's bandit arm -> selection weight.
         w = np.array([self._BASE_W[op] * self.rng.beta(*self._stats[op])
@@ -995,6 +1060,8 @@ class Mutator:
                 tree = self._apply(tree, _SetMember())
             elif op == "while_for":
                 tree = self._apply(tree, _WhileFor())
+            elif op == "invariant_hoist":
+                tree = self._apply(tree, _InvariantHoist(rank=site or 0))
             else:
                 return None
             ast.fix_missing_locations(tree)
