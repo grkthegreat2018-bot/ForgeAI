@@ -5116,3 +5116,33 @@ project (D:\windsurf\VerdantTweaks) � not part of this repo's chain.
   document-order skew for future data experiments
 - queue watcher verified: gpu_busy detection correct
 - control ~step 25k/30k — completion + compare + queue in next 15-25min
+
+## PAUSED 2026-12-31 ~10:45 (user request — machine needed free)
+
+### Kill-state
+- exp18 (sc-ortho 4k-step transfer test) killed early — relaunch with:
+  `python -u -X utf8 -W ignore .devin/overnight/exp18_scortho_transfer.py`
+  (~25 min, 2 arms on shuffled pack, has --ckpt-every 1000 but script
+  restarts rather than resumes — improvement: pass --resume).
+- All other GPU/RSI processes stopped; GPU verified idle.
+
+### Completed this morning (all committed)
+- EXP13 POSITIVE: sc-ortho 0.01 improves held-out 6.764 vs 6.853 baseline
+- EXP14 SCALE-REVERSAL: growth wins at small scale (grow25 4.527 best,
+  always-L6 4.656 worst) — INVERTS at flagship scale (EXP16). Wiki+docs
+  corrected: growth for <=15min probes, fixed depth for full runs.
+- Interruptible training: pretrain_scratch --ckpt-every/--resume verified
+- Checker judge gated on FORGE_CHECKER_CKPT (random-init was dead weight)
+- HF cache repaired (local_dir mode, symlink bypass); T4b positive result
+
+### Next-session queue (priority order)
+1. exp18 relaunch — does sc-ortho transfer to longer training
+2. Engine handoffs from survey: wire ModelCascade into chat_completions
+   (exists unused!), extend resp cache to /v1/messages+/v1/infill (few
+   lines each — pattern at forge_server.py _cache_get/:1677), reuse
+   routing-forward KV in chat_loop (use_cache=False->True)
+3. RSI handoffs: AST-diff judge summarizer, research pre-injection
+   (removes 2nd gen pass), BES template subgoals
+4. EXP17 rerun on packed_stream_shuf.bin (tail-skew fixed) — validate
+   data-composition rankings hold with representative holdout
+5. Optional: xgrammar prevention-side dup fix scoping
