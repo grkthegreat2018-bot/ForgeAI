@@ -2734,12 +2734,79 @@ class CodeEvolve:
         return [f"- {s['summary']} (delta {s['delta']:+.4g})"
                 for _, s in scored[:k]]
 
-    # ── same-model judge ────────────────────────────────────────────
-    # Promotions and plausible-but-wrong rejects get a critique from the
-    # proposer itself: winner→winner pairs teach it WHAT works, and
-    # rejected+why pairs are the DPO/repair signal. Critiques land in
-    # code_insights, which INSIGHT: and _relevant_insights feed back
-    # into later prompts.
+    # ── judge: mechanical-first ─────────────────────────────────────
+    # The judge's output is documentation fed back into later prompts —
+    # no decision value. Mechanical AST-diff summaries carry denser,
+    # more actionable retrieval signal than vague LLM prose at zero
+    # cost (non-LLM handoff 2027-01-01); the LLM critique only fires
+    # when cfg.judge_llm is explicitly enabled.
+    @staticmethod
+    def _mech_win_summary(old: str, new: str, delta: float, metric: str) -> str:
+        """AST-diff digest of what changed between incumbent and challenger."""
+        import ast as _ast
+
+        def _callees(code):
+            try:
+                tree = _ast.parse(code)
+            except SyntaxError:
+                return set(), 0, 0
+            fns, loops, conds = set(), 0, 0
+            for node in _ast.walk(tree):
+                if isinstance(node, _ast.Call):
+                    f = node.func
+                    if isinstance(f, _ast.Attribute):
+                        fns.add(f.attr)
+                    elif isinstance(f, _ast.Name):
+                        fns.add(f.id)
+                elif isinstance(node, (_ast.For, _ast.While)):
+                    loops += 1
+                elif isinstance(node, _ast.If):
+                    conds += 1
+            return fns, loops, conds
+
+        old_f, old_l, old_c = _callees(old)
+        new_f, new_l, new_c = _callees(new)
+        added = sorted(new_f - old_f)[:4]
+        removed = sorted(old_f - new_f)[:4]
+        parts = []
+        if added:
+            parts.append("adds " + "/".join(added))
+        if removed:
+            parts.append("drops " + "/".join(removed))
+        if new_l < old_l:
+            parts.append(f"loops {old_l}->{new_l} (vectorized)")
+        elif new_l > old_l:
+            parts.append(f"loops {old_l}->{new_l}")
+        if new_c < old_c - 1:
+            parts.append(f"branches {old_c}->{new_c} (simplified)")
+        if "cache" in new.lower() and "cache" not in old.lower():
+            parts.append("introduces caching")
+        if not parts:
+            parts.append("rewrites body (same callee profile)")
+        return (f"+{delta:.4f} on {metric}: " + "; ".join(parts))[:280]
+
+    @staticmethod
+    def _mech_fail_summary(stage: str, err: str) -> str:
+        """Error-class digest — more actionable in retrieval than prose."""
+        e = err.lower()
+        if "nameerror" in e or "is not defined" in e:
+            cls = "undefined-name (mutation binding-order or scope bug)"
+        elif "syntaxerror" in e or "indentationerror" in e:
+            cls = "broken syntax (generation truncation or bracket mismatch)"
+        elif "shape" in e or "dimension" in e or "size mismatch" in e:
+            cls = "shape/dimension mismatch"
+        elif "timeout" in e or "timed out" in e:
+            cls = "timeout (infinite loop or too-slow algorithm)"
+        elif "out of memory" in e or "oom" in e:
+            cls = "OOM (memory blowup)"
+        elif "typeerror" in e:
+            cls = "type error (wrong argument types/count)"
+        elif "nan" in e or "inf" in e:
+            cls = "numeric blowup (nan/inf)"
+        else:
+            cls = (err.strip().splitlines() or ["unknown"])[-1][:80]
+        return f"fail@{stage}: {cls}"[:280]
+
     def _judge_gen(self, prompt: str) -> str:
         """One critique generation through whichever proposer handle is
         live; failures never propagate into the eval loop."""
@@ -2777,7 +2844,13 @@ class CodeEvolve:
             "CHALLENGER:\n```python\n" + code[:1400] + "\n```\n"
             "In 2-3 sentences: what did the challenger change and why is "
             "it better? Name the concrete technique.")
-        critique = self._judge_gen(prompt)
+        mech = self._mech_win_summary(old, code, ev.get("delta", 0.0),
+                                      self.metric)
+        critique = mech
+        if getattr(self.cfg, "judge_llm", False):
+            llm_note = self._judge_gen(prompt)
+            if llm_note:
+                critique = f"{mech} | llm: {llm_note}"
         if critique:
             self._write_insight(
                 "judge",
@@ -2792,11 +2865,16 @@ class CodeEvolve:
             "```python\n" + code[:1400] + "\n```\n"
             "In 2-3 sentences: what is wrong with it and what should be "
             "fixed?")
-        critique = self._judge_gen(prompt)
+        mech = self._mech_fail_summary(stage, err)
+        critique = mech
+        if getattr(self.cfg, "judge_llm", False):
+            llm_note = self._judge_gen(prompt)
+            if llm_note:
+                critique = f"{mech} | llm: {llm_note}"
         if critique:
             self._write_insight(
                 "judge_fail",
-                f"{self.target.name} fail@{stage}: {critique}",
+                f"{self.target.name} {critique}",
                 0.0, -1e9)
 
     def _write_insight(self, kind: str, summary: str, delta: float,
