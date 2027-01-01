@@ -2201,11 +2201,15 @@ with depth growth mid-run** — sub-hour training is real. Hard facts:
 - **WDDM paging cliff**: bs8/1024 peaks 7.44GB, bs16/1024 14.57GB.
   Exceeding VRAM silently pages system memory — throughput collapses
   ~15x, no OOM. Trust `max_memory_allocated`, not driver prints.
-- **Optimizers**: `--optimizer rmsmuon` available (RMS-matched Muon —
-  canonical Muon diverges here because Newton-Schulz is scale-invariant
-  and amplifies noise to full coherent steps; RMS-matching to 0.2 fixes
-  magnitude sensitivity and beat AdamW in micro-probe). 2000-step
-  validation = exp20; until it lands AdamW remains the default.
+- **Optimizers**: AdamW only. rmsmuon SHELVED (exp20: holdout 5.15
+  vs adamw 3.58 at 2000 steps — micro-probe win did not transfer).
+  META-RULE: micro-probe wins do not constitute evidence — growth,
+  sc-ortho and rmsmuon all reversed at scale. Validate training-method
+  claims at >=2000 steps on real data before adopting.
+- **Process hygiene (user directive 2027-01-01)**: before launching ANY
+  new GPU/training test or process, scan active compute (nvidia-smi +
+  python process list), kill or wait for existing jobs, rescan to
+  confirm before firing. Never stack GPU jobs.
 - **Interruptibility**: `--ckpt-every N` + `--resume` — rolling atomic
   checkpoint (weights+optimizer+step), verified end-to-end. Use for any
   run >5 min. GPU-free detection for queue watchers MUST use
