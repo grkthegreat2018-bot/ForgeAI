@@ -717,3 +717,52 @@ for any training-method claim must happen at >=2000 steps on real data**
 — micro-probes are for debugging mechanics, not for evidence. The one
 exception: function-preservation properties (growth exactness) transfer
 because they are mathematical identities, not empirical effects.
+
+
+## EXP21 — AntiCopyPenalty controlled validation (2027-01-01 afternoon)
+
+Same target/seed/budget, LLM proposer, anticopy off vs on:
+
+| arm | evals | rows | dup rate | wall |
+|---|---|---|---|---|
+| off | 11 | 15 | 20% (3/15) | 1.9 min |
+| on | 12 | 14 | **0% (0/14)** | 1.1 min |
+
+Mechanism validated: verbatim regeneration of prompt content
+(parent + inspirations) eliminated entirely. On-arm faster wall-clock
+(fewer wasted evals; penalty overhead <1.5% per microbench). Test-fail
+rows in the on-arm are ordinary weak-model semantic errors (undefined
+vars, hallucinated APIs) — NOT corruption from forced divergence:
+programs stay syntactically valid and structurally plausible.
+
+Dup-mechanism analysis (off-arm rows): dups are mixed — some exact
+parent copies (similarity 1.0), some convergence onto a shared attractor
+program from different parents (sim-to-parent 0.22 but identical to an
+elite row). Since elites appear in prompts as inspirations, anticopy
+covers both cases. Genuine mode collapse without prompt presence would
+need other levers (hints/temperature) — not observed as dominant here.
+
+Neither arm found improvements (small sample, weak-model quality floor
+dominates). Whether forced divergence improves evolutionary OUTCOMES
+needs a longer campaign — the mechanism itself is proven and now
+default-on (proposer_anticopy config).
+
+### AlphaEvolve structural insight (design candidate)
+AlphaEvolve generates DIFFS not rewrites — copying impossible by
+construction. EXP22 probing whether the local 1.7B proposer can produce
+valid search/replace blocks; if parse+match rates are high, diff-format
+output is the structural successor to anticopy.
+
+
+## EXP22 — diff-format output probe NEGATIVE (2027-01-01)
+
+AlphaEvolve-style search/replace output tested on the local lfm3 1.7B
+proposer: 0/10 generations produced a single parseable block. Failure
+modes: echoing instructions, truncation loops, and — critically — the
+model's tool-call training HIJACKS the format (`<<<<<<< SEARCH` triggers
+`<tool_call><function=Search>` emission). Weak local models cannot do
+aider-style diffs without a dedicated fine-tune. Diff-format output
+SHELVED as conditional candidate (revisit only if a synthetic diff-SFT
+corpus is ever built — the format would need to avoid the word
+SEARCH entirely given the tool-call collision). AntiCopyPenalty +
+full-rewrite remains the production path.

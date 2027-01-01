@@ -2230,7 +2230,13 @@ with depth growth mid-run** — sub-hour training is real. Hard facts:
 - **RSI harness**: mutator corruption fixed (locals_bind def-time swaps,
   funcify module guard) — but mutation traction is narrow on non-kernel
   code; dup rate in production DBs is ~75% (exploitation collapse), the
-  top RSI waste item.
+  top RSI waste item. **AntiCopyPenalty (validated EXP21)**: per-prompt
+  logits processor penalizing prompt-span regeneration beyond 24 tokens,
+  exponential in match length — dup rate 20%→0% controlled. Default-on
+  (`proposer_anticopy`); wired into serial + batch proposer paths.
+  CAUTION: decode logits are inference tensors — clone-and-modify only,
+  never in-place. Diff-format output shelved (EXP22: 0% parse on 1.7B —
+  tool-call training hijacks the SEARCH marker).
 
 ## Engine Invariants (from the ENGINE_CRITIQUE_DB fix pass)
 
