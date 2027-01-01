@@ -692,3 +692,28 @@ compressible/predictable than code+chat).
 exp19 progress was monitored entirely through the rolling .ckpt files
 (step+loss readable mid-run) — no log scraping needed. 700MB per ckpt
 for the 50M model, ~3s write every 2000 steps, zero measurable slowdown.
+
+
+## EXP20 — rmsmuon NEGATIVE at real scale (2027-01-01)
+
+2000 steps, d512/L4, bs8/seq1024, packed stream — adamw lr 3e-3 vs
+rmsmuon lr 0.02 (RMS-matched 0.2):
+
+| arm | train loss | holdout loss |
+|---|---|---|
+| adamw | 3.853 | **3.577** |
+| rmsmuon | 5.404 | 5.149 |
+
+The micro-probe win (7.00 vs 7.25 at 500 steps on synthetic data) did
+NOT transfer — rmsmuon is dramatically worse at real scale, in both
+train and holdout. Same failure shape as sc-ortho (EXP13 win → EXP18
+reversal) and growth (EXP11/14 win → EXP16 reversal). Shelved.
+
+### META-PATTERN — small-scale wins do not transfer (3/3 this program)
+Every small-scale positive result in this program reversed at scale:
+growth (2-3tok/param → 20tok/param inversion), sc-ortho (1500-step →
+4000-step), rmsmuon (500-step synthetic → 2000-step real). **Validation
+for any training-method claim must happen at >=2000 steps on real data**
+— micro-probes are for debugging mechanics, not for evidence. The one
+exception: function-preservation properties (growth exactness) transfer
+because they are mathematical identities, not empirical effects.
