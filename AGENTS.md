@@ -2201,11 +2201,28 @@ with depth growth mid-run** — sub-hour training is real. Hard facts:
 - **WDDM paging cliff**: bs8/1024 peaks 7.44GB, bs16/1024 14.57GB.
   Exceeding VRAM silently pages system memory — throughput collapses
   ~15x, no OOM. Trust `max_memory_allocated`, not driver prints.
-- **Optimizers**: AdamW only. The inline Muon diverges non-monotonically
-  (NaN at 2x LR) — do not use until debugged.
+- **Optimizers**: `--optimizer rmsmuon` available (RMS-matched Muon —
+  canonical Muon diverges here because Newton-Schulz is scale-invariant
+  and amplifies noise to full coherent steps; RMS-matching to 0.2 fixes
+  magnitude sensitivity and beat AdamW in micro-probe). 2000-step
+  validation = exp20; until it lands AdamW remains the default.
+- **Interruptibility**: `--ckpt-every N` + `--resume` — rolling atomic
+  checkpoint (weights+optimizer+step), verified end-to-end. Use for any
+  run >5 min. GPU-free detection for queue watchers MUST use
+  memory+utilization thresholds, never nvidia-smi compute-apps (WDDM
+  lists every GUI process).
 - **Growth**: `forge/model/growth.py` depth growth is function-exact
   (logit diff 0.0). Optimizer-state carry works for depth; FFN growth
-  replaces modules (momentum loss there is inherent).
+  replaces modules (momentum loss there is inherent). **Verdict is
+  scale-dependent (EXP14/EXP16)**: growth wins at <=2-3 tok/param probes,
+  LOSES at flagship scale (fixed-L6 2.32 vs growth 2.42) — use growth
+  for <=15-min probes, fixed depth for full runs.
+- **Data iteration validated (EXP19)**: composition differences are
+  measurable in a 12-min train+eval loop (in-domain gaps 1.4+ nats).
+  Document-shuffled packs mandatory — document-ordered packing skews
+  tail holdouts (chat/prose tail vs reasoning/code bulk).
+- **sc-ortho shelved**: EXP13's small-scale win does not transfer to
+  4000-step training (EXP18 negative on train AND holdout).
 - **RSI harness**: mutator corruption fixed (locals_bind def-time swaps,
   funcify module guard) — but mutation traction is narrow on non-kernel
   code; dup rate in production DBs is ~75% (exploitation collapse), the
