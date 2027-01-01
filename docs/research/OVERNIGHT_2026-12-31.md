@@ -611,3 +611,58 @@ fewer params simply train faster. Practical rule for the sub-hour
 iteration workflow: use growth for <=15 min probes, fixed depth for the
 full-scale runs. Optimizer-state carry confirmed working in all growth
 arms ('registered 22 new params').
+
+
+## EXP18 — sc-ortho transfer test: NEGATIVE, EXP13 win does not transfer (2027-01-01)
+
+4000 steps on the shuffled pack (EXP13 was 800 steps on unshuffled):
+
+| arm | train loss | holdout loss |
+|---|---|---|
+| base4k | **3.097** | **2.8691** |
+| sc4k (0.01) | 3.241 | 3.0108 |
+
+Baseline beats sc-ortho on BOTH train and holdout at longer training.
+The EXP13 small-scale win was a short-training regularization effect —
+at realistic budgets the penalty drags optimization. Confound: data also
+changed (shuffled vs not), so length-vs-data attribution is imperfect —
+but either way sc-ortho is NOT a free win at flagship-relevant scale.
+Shelved; not adopted.
+
+Note: holdout < train loss here because document shuffling distributes
+near-duplicate docs into both regions (partial memorization) — still
+apples-to-apples across arms.
+
+
+## Muon instability — mechanism found + RMS-match fix validated at micro scale (2027-01-01)
+
+Round-1 probe measurements (d256/L4, 50 steps, identical batches):
+- canonical Muon upd/grad RMS ratio 480-3000x — orthogonalization is
+  scale-INVARIANT: Newton-Schulz normalizes away gradient magnitude, so
+  tiny early-training gradient noise gets amplified to full-magnitude
+  COHERENT updates that don't cancel (unlike AdamW's random-walk noise).
+  Weights get walked off their init scale in ~25 steps -> divergence.
+- warmup helps (cold-start noise is worst) but doesn't fix it.
+
+Round-2 controlled comparison (80 steps, identical batch sequences):
+| arm | final loss | min loss |
+|---|---|---|
+| adamw control | 7.25 | 6.07 |
+| canonical muon | 8.79 | 7.02 |
+| **rms-matched muon** | **7.00** | **5.83** |
+| canonical + warm20 | 7.60 | 6.57 |
+| rms-matched + warm20 | 7.04 | 6.00 |
+
+RMS-matched Muon (rescale post-NS update to RMS 0.2 before applying lr,
+restoring magnitude sensitivity) BEATS adamw at micro scale and never
+diverges. Caveat: 80 steps is tiny — needs 2000+ step validation (exp20).
+If it holds: ~1.3x data efficiency would cut flagship training time
+significantly.
+
+## Infra lesson: nvidia-smi compute-apps on WDDM
+
+`nvidia-smi --query-compute-apps=pid` on Windows WDDM lists EVERY process
+with a GPU context (IDE, browser, dwm) — a gpu_free() gate keyed on it
+never fires on a desktop machine (chain3 deadlocked on this). Correct
+gate: memory usage threshold (training allocates GBs; desktop residual
+is ~600MB) — util% + memory < 2GB. Documented in FAILURE_CATALOG.

@@ -341,3 +341,12 @@ UTF-16LE; python subprocess redirects write raw bytes. Log parsers must
 detect encoding (BOM/null bytes) — see exp16_compare._read_log.
 
 **Cost of the lesson**: ~2 hours of overnight GPU-chain debugging.
+
+
+## 2027-01-01 — gpu_free() deadlock on WDDM desktop
+
+nvidia-smi --query-compute-apps=pid on Windows/WDDM returns every process
+holding a GPU context — desktop apps included — so a queue watcher keyed
+on 'no compute apps' never fires. Use memory+utilization thresholds:
+free = util < 5% and memory.used < 2000 MiB (desktop residual ~600MiB,
+training allocations are multi-GB).
