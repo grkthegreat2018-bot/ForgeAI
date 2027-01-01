@@ -118,6 +118,37 @@ class MinimalMuon(torch.optim.Optimizer):
                     p.add_(u, alpha=-lr)
 
 
+class RMSMuon(MinimalMuon):
+    """Muon with post-orthogonalization RMS matching (probe-validated
+    2027-01-01, see docs/research/OVERNIGHT_2026-12-31.md): canonical Muon
+    amplifies scale-invariant noise to full-magnitude coherent updates and
+    diverges at this scale; rescaling the orthogonalized update to RMS 0.2
+    before applying lr restores magnitude sensitivity. Micro-scale probe:
+    final 7.00 vs adamw 7.25 vs canonical muon 8.79 on identical batches."""
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        for group in self.param_groups:
+            lr, mom = group['lr'], group['momentum']
+            for p in group['params']:
+                if p.grad is None:
+                    continue
+                g = p.grad
+                state = self.state[p]
+                if 'buf' not in state:
+                    state['buf'] = torch.zeros_like(g)
+                buf = state['buf']
+                buf.mul_(mom).add_(g)
+                u = g.add(buf, alpha=mom)
+                if p.dim() == 2:
+                    u = self._newton_schulz(u, group['ns_steps']).to(p.dtype)
+                    rms = u.pow(2).mean().sqrt().clamp_min(1e-12)
+                    u = u * (0.2 / rms)
+                    p.add_(u, alpha=-lr)
+                else:
+                    p.add_(u, alpha=-lr)
+
+
 class _MultiOpt:
     """Optimizer facade stepping multiple inner optimizers as one."""
 
@@ -168,7 +199,7 @@ def main():
     ap.add_argument('--batch-size', type=int, default=8)
     ap.add_argument('--steps', type=int, default=2000)
     ap.add_argument('--lr', type=float, default=3e-3)
-    ap.add_argument('--optimizer', default='adamw', choices=['adamw', 'muon'])
+    ap.add_argument('--optimizer', default='adamw', choices=['adamw', 'muon', 'rmsmuon'])
     ap.add_argument('--grow-at-step', type=int, default=0, help='0 = no growth')
     ap.add_argument('--grow-depth', type=int, default=0)
     ap.add_argument('--grow-ffn', type=float, default=0.0)
@@ -210,7 +241,7 @@ def main():
     print(f"model: {nparams / 1e6:.1f}M params, vocab {args.vocab_size}")
 
     def make_opt(m):
-        if args.optimizer == 'muon':
+        if args.optimizer in ('muon', 'rmsmuon'):
             # canonical split: muon for 2D block weights, adamw for embed/head/norm
             muon_params, adam_params = [], []
             for name, p in m.named_parameters():
@@ -219,7 +250,8 @@ def main():
                 else:
                     adam_params.append(p)
             print(f"muon split: {len(muon_params)} muon / {len(adam_params)} adamw params")
-            opts = [MinimalMuon(muon_params, lr=args.lr * 6.0),
+            muon_cls = RMSMuon if args.optimizer == 'rmsmuon' else MinimalMuon
+            opts = [muon_cls(muon_params, lr=args.lr * 6.0),
                     torch.optim.AdamW(adam_params, lr=args.lr, betas=(0.9, 0.95), fused=True)]
             return _MultiOpt(opts)
         return torch.optim.AdamW(m.parameters(), lr=args.lr, betas=(0.9, 0.95), fused=True)
