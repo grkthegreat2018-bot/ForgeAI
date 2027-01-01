@@ -86,6 +86,26 @@ _STREAM_IDLE_TIMEOUT_S = 300.0
 # byte-exact request→response memoization only, NO fuzzy dedup).
 _RESP_CACHE_MAX = 256
 
+# Trivial-turn fast path (non-LLM handoff 2027-01-01): a single-turn pure
+# greeting/ack costs a full prefill+decode under _gen_lock for zero value.
+# ONLY fires when the conversation is exactly one user message — multi-turn
+# trivial replies are often answers to assistant questions and must reach
+# the model. Disable with FORGE_NO_CANNED=1.
+_TRIVIAL_CANNED_RE = re.compile(
+    r"^(?:hello+|hi+|hey+|yo|hiya|howdy|sup|wassup|what\'?s up|"
+    r"good\s+(?:morning|afternoon|evening|night)|greetings|"
+    r"thanks?|thank\s+you|thx|ty|cheers|"
+    r"bye+|good\s*bye|see\s+(?:ya|you)|later)"
+    r"[\s.!?~]*$", re.IGNORECASE)
+_TRIVIAL_CANNED_REPLIES = {
+    "greet": ["Hello! How can I help you today?",
+              "Hi there! What can I do for you?",
+              "Hey! What are we working on?"],
+    "thanks": ["You're welcome!", "Anytime!", "Happy to help!"],
+    "bye": ["Goodbye!", "See you later!", "Take care!"],
+}
+
+
 # HF-repo-id shape for /v1/router/register (e.g. "LiquidAI/LFM2.5-1.2B"):
 # two dotted-word segments, no path separator, and the string must not
 # exist on disk (local paths win — a "dir/file" that exists stays local).
@@ -1164,6 +1184,54 @@ class ForgeServer:
             model, prompt, logits_processor=penalty_proc,
             eos_token_ids=eos_token_ids, **stream_kw))
 
+    def _trivial_canned(self, req) -> dict | None:
+        """Canned response for single-turn pure greeting/ack messages.
+
+        Conservative by design: exactly one user message, no tools, no
+        system context — anything richer goes to the model. Multi-turn
+        trivial replies are excluded deliberately: they are often answers
+        to assistant questions, where a canned reply breaks the flow.
+        """
+        if os.environ.get("FORGE_NO_CANNED"):
+            return None
+        if req.tools or len(req.messages) != 1:
+            return None
+        msg = req.messages[0]
+        if getattr(msg, "role", "") != "user":
+            return None
+        content = getattr(msg, "content", "")
+        if not isinstance(content, str):
+            return None
+        text = content.strip()
+        if len(text) > 64 or not _TRIVIAL_CANNED_RE.match(text):
+            return None
+        low = text.lower()
+        if any(w in low for w in ("thank", "thx", "ty", "cheers")):
+            kind = "thanks"
+        elif any(w in low for w in ("bye", "later", "see ya", "see you")):
+            kind = "bye"
+        else:
+            kind = "greet"
+        import hashlib as _hl
+        replies = _TRIVIAL_CANNED_REPLIES[kind]
+        pick = int(_hl.sha256(text.encode()).hexdigest(), 16) % len(replies)
+        reply = replies[pick]
+        return {
+            "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": req.model,
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": reply,
+                            "tool_calls": None},
+                "finish_reason": "stop",
+                "logprobs": None,
+            }],
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0,
+                      "total_tokens": 0},
+        }
+
     def _cache_key(self, req) -> str | None:
         """sha256 of the canonicalized request (model + messages/prompt
         + sampling params — stream/n/stream_options are transport-only
@@ -1659,6 +1727,11 @@ class ForgeServer:
                 # stream needs per-choice chunk fan-out we don't do.
                 raise HTTPException(
                     400, "n>1 parallel choices require stream=false")
+            if not req.stream:
+                canned = self._trivial_canned(req)
+                if canned is not None:
+                    return canned
+
             prompt = self._build_prompt(req)
 
             if req.stream:
