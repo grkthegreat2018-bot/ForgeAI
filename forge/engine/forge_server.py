@@ -1185,7 +1185,12 @@ class ForgeServer:
             if hit is None:
                 return None
             self._resp_cache.move_to_end(key)
-            choices = hit.get("choices") or ()
+            choices = hit.get("choices")
+            if choices is None:
+                # non-OpenAI shapes (Anthropic messages, infill): single
+                # response object — serves n=1 requests as-is
+                return dict(hit) if n <= 1 else None
+            choices = choices or ()
             if len(choices) < n:
                 return None
         out = dict(hit)
@@ -1970,6 +1975,11 @@ class ForgeServer:
             """Fill-in-the-middle code completion."""
             req.model = _resolve_model(req.model)
             prompt = f"<|fim_prefix|>{req.prefix}<|fim_suffix|>{req.suffix}<|fim_middle|>"
+            cache_key = self._cache_key(req)
+            if cache_key is not None:
+                hit = self._cache_get(cache_key, 1)
+                if hit is not None:
+                    return hit
             raw_text = registry.generate(
                 req.model, prompt,
                 max_new_tokens=req.max_tokens,
@@ -1977,7 +1987,7 @@ class ForgeServer:
                 top_p=req.top_p,
                 stop=["<|fim_middle|>", "\n\n"],
             )
-            return {
+            resp = {
                 "id": f"infill-{uuid.uuid4().hex[:12]}",
                 "object": "text_completion",
                 "created": int(time.time()),
@@ -1987,11 +1997,19 @@ class ForgeServer:
                 "usage": _usage_dict(
                     registry.get_engine(req.model), prompt, raw_text or ""),
             }
+            if cache_key is not None:
+                self._cache_put(cache_key, resp)
+            return resp
 
         @app.post("/v1/messages")
         async def messages(req: MessagesRequest):
             """Anthropic-compatible /v1/messages endpoint."""
             prompt = self._build_anthropic_prompt(req)
+            cache_key = self._cache_key(req)
+            if cache_key is not None:
+                hit = self._cache_get(cache_key, 1)
+                if hit is not None:
+                    return hit
             raw_text = registry.generate(
                 req.model, prompt,
                 max_new_tokens=req.max_tokens,
@@ -2002,7 +2020,7 @@ class ForgeServer:
                 seed=req.seed,
             )
             resp_id = f"msg_{uuid.uuid4().hex[:24]}"
-            return {
+            resp = {
                 "id": resp_id,
                 "type": "message",
                 "role": "assistant",
@@ -2017,6 +2035,9 @@ class ForgeServer:
                         registry.get_engine(req.model), raw_text or ""),
                 },
             }
+            if cache_key is not None:
+                self._cache_put(cache_key, resp)
+            return resp
 
         @app.post("/v1/batch/completions")
         async def batch_completions(req: BatchGenerateRequest):
