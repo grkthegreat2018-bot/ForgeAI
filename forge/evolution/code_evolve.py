@@ -218,6 +218,16 @@ class CodeEvolveConfig:
                                                # code) instead of the
                                                # template's empty think
                                                # pair. Costs gen tokens.
+    proposer_anticopy: bool = True             # AntiCopyPenalty on the
+                                               # code-generation passes —
+                                               # penalizes verbatim
+                                               # regeneration of the parent
+                                               # beyond anticopy_allowed
+                                               # tokens (the dup-crisis fix;
+                                               # sampling jitter alone left
+                                               # ~75% dup rows).
+    proposer_anticopy_allowed: int = 24        # free-match length in tokens
+                                               # (idioms/imports reuse)
     think_budget: int = 512                    # Spark: BUDGET-FORCED
                                                # thinking — pass 1 thinks
                                                # <=N tokens (unbounded
@@ -513,6 +523,78 @@ class OvEngine:
             repetition_penalties=[repetition_penalty],
             stops=[stop] if stop else None)
         return texts[0] if texts else ""
+
+
+class AntiCopyPenalty:
+    """Logits processor penalizing verbatim regeneration of long spans
+    from a reference token sequence (the proposer prompt, which embeds
+    the parent program).
+
+    Rationale: the dup crisis — exploitation collapse where the proposer
+    regurgitates the parent verbatim — is the top RSI waste item (~75%
+    of rows in production DBs). Sampling-level diversity (temp jitter,
+    fresh seeds, strategy hints) does not break the copy attractor; this
+    penalizes the continuation token of any span matching the reference
+    beyond ``allowed`` tokens, exponentially in match length — DRY-style,
+    but against the reference rather than self-repetition. Matches up to
+    ``allowed`` tokens stay free so idioms and small reused fragments
+    (imports, boilerplate) are not taxed.
+
+    Stateless by design: each call rescans from the passed generated ids
+    only, so batch-stream refills/resets cannot corrupt it. Scan depth
+    is capped at ``allowed + 10``: at base 1.75 the penalty there is
+    ~270 logits (a hard ban) so deeper precision is pointless — and the
+    cap bounds worst-case cost per decode step.
+    """
+
+    def __init__(self, ref_ids, multiplier: float = 1.0, base: float = 1.75,
+                 allowed: int = 24):
+        self.ref = [int(t) for t in ref_ids]
+        self.mult = float(multiplier)
+        self.base = float(base)
+        self.allowed = int(allowed)
+        self.max_match = self.allowed + 10
+        pos: dict[int, list[int]] = {}
+        for idx, t in enumerate(self.ref):
+            pos.setdefault(t, []).append(idx)
+        self.pos = pos
+
+    def __call__(self, logits, gen_ids):
+        if not gen_ids or not self.ref or self.mult <= 0:
+            return logits
+        m = len(gen_ids)
+        last = int(gen_ids[-1])
+        hits = self.pos.get(last)
+        if not hits:
+            return logits
+        cap = min(m, self.max_match)
+        pens: dict[int, float] = {}
+        for i in hits:
+            r = 1
+            while (r < cap and i - r >= 0
+                   and self.ref[i - r] == int(gen_ids[m - 1 - r])):
+                r += 1
+            # llama.cpp DRY convention: penalty starts AT the allowed
+            # length with exponent 0 (mild nudge = multiplier), growing
+            # exponentially beyond — repeat_len counts tokens already in
+            # context, the penalized token is the one that would extend
+            # the copy. No sequence breakers: unlike prose self-
+            # repetition, verbatim copying IS copying across newlines.
+            if r >= self.allowed and i + 1 < len(self.ref):
+                cont = self.ref[i + 1]
+                pen = self.mult * self.base ** (r - self.allowed)
+                if pen > pens.get(cont, 0.0):
+                    pens[cont] = pen
+        if not pens:
+            return logits
+        # Decode runs under inference_mode — logits are inference tensors
+        # and in-place mutation is forbidden. Both call sites (serial and
+        # batched) use the RETURN value, so clone-and-modify is correct.
+        logits = logits.clone()
+        row = logits[0] if getattr(logits, "dim", lambda: 0)() == 2 else logits
+        for tok, pen in pens.items():
+            row[tok] -= pen
+        return logits
 
 
 class LLMProposer:
@@ -1183,6 +1265,26 @@ class LLMProposer:
         return list(getattr(g, "stop_suffixes", ()) or ()) \
             if g is not None else []
 
+    def _anticopy_procs(self, eng, prompts: list[str]):
+        """Per-prompt AntiCopyPenalty list for generate_batch — the ref
+        is the full wrapped prompt (which embeds the parent program).
+        None when disabled or tokenization is unavailable; individual
+        entries fall back to None rather than failing the batch."""
+        if not getattr(self.cfg, "proposer_anticopy", True):
+            return None
+        allowed = int(getattr(self.cfg, "proposer_anticopy_allowed", 24))
+        out = []
+        for p in prompts:
+            try:
+                ids = eng.tokenizer.encode(p)
+                if hasattr(ids, "ids"):
+                    ids = ids.ids
+                out.append(AntiCopyPenalty(list(ids), allowed=allowed)
+                           if ids else None)
+            except Exception:
+                out.append(None)
+        return out if any(x is not None for x in out) else None
+
     def _pick_hint(self) -> int:
         """Thompson-sampled hint index. Cold start (all Beta(1,1)) ==
         the old uniform rotation; verified promotion credit sharpens
@@ -1663,23 +1765,29 @@ class LLMProposer:
                     think = t if isinstance(t, str) else t.get("text", "")
                     think = think.split("</think>")[0]
                     prefix = wrapped + think + "</think>\n```python\n"
+                    _proc = (self._anticopy_procs(eng, [prefix])
+                             or [None])[0]
                     c = eng.generate(
                         prefix, max_new_tokens=self.cfg.max_gen_tokens,
                         temperature=self.cfg.temperature,
                         top_p=self.cfg.top_p,
                         top_k=self.cfg.top_k, finish_sentence=False,
-                        stop=[im_end] + self._xstops())
+                        stop=[im_end] + self._xstops(),
+                        logits_processor=_proc)
                     code = c if isinstance(c, str) else c.get("text", "")
                     # Tag the think region so _extract_code strips it
                     # before candidate selection.
                     return "<think>" + think + "</think>\n```python\n" + code
+                _proc = (self._anticopy_procs(eng, [wrapped])
+                         or [None])[0]
                 out = eng.generate(
                     wrapped,
                     max_new_tokens=self.cfg.max_gen_tokens,
                     temperature=self.cfg.temperature,
                     top_p=self.cfg.top_p,
                     top_k=self.cfg.top_k, finish_sentence=False,
-                    stop=[im_end] + self._xstops())
+                    stop=[im_end] + self._xstops(),
+                    logits_processor=_proc)
             return out if isinstance(out, str) else out.get("text", "")
         model, tok = eng
         import torch   # lazy — module stays importable without torch
@@ -1760,9 +1868,10 @@ class LLMProposer:
                                   for t in thinks]
                         seeds2 = [_rnd.randrange(1 << 60)
                                   for _ in range(n)]
+                        codeprompts = [w + t + "</think>\n```python\n"
+                                       for w, t in zip(wrapped, thinks)]
                         codes = eng.generate_batch(
-                            [w + t + "</think>\n```python\n"
-                             for w, t in zip(wrapped, thinks)],
+                            codeprompts,
                             max_new_tokens=self.cfg.max_gen_tokens,
                             temperature=self.cfg.temperature,
                             top_p=self.cfg.top_p,
@@ -1773,6 +1882,8 @@ class LLMProposer:
                                 1.0 + 0.25 * _rnd.random()
                                 for _ in range(n)],
                             seeds=seeds2, stops=[[im_end] + xs] * n,
+                            logits_processors=self._anticopy_procs(
+                                eng, codeprompts),
                             skip_special_tokens=True)
                         raws = ["<think>" + t + "</think>\n```python\n"
                                 + (c or "")
@@ -1786,6 +1897,8 @@ class LLMProposer:
                             top_k=self.cfg.top_k, temperatures=temps,
                             repetition_penalties=reps, seeds=seeds,
                             stops=[[im_end] + xs] * n,
+                            logits_processors=self._anticopy_procs(
+                                eng, wrapped),
                             skip_special_tokens=True)
                     # SEARCH: rows get ONE batched regen — the extra
                     # round-trip is shared across all lookups.
