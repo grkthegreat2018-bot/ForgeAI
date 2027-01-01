@@ -30,7 +30,7 @@ findings in docs/research/. Implementation status:
   infra to validate. Poor quick win.
 - Embeddings/rerank small-model handoff: correct but requires model
   selection + eval harness. Medium value.
-- n>1 through generate_batch: small win, easy — next session.
+- n>1 through generate_batch: NOT easy on inspection — the serial path supports logprobs/DRY/json_schema/LoRA-swap/penalty-processors per item, generate_batch does not. A narrow fast path (only when none of those are active) adds branching complexity to a security-sensitive endpoint for a rare request shape. Defer until n>1 usage is measured.
 - SystemOne state-KV caching: real but narrow endpoint.
 
 ## NEXT-SESSION CANDIDATES (ranked)

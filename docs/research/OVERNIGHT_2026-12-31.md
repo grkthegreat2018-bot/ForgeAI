@@ -666,3 +666,29 @@ with a GPU context (IDE, browser, dwm) — a gpu_free() gate keyed on it
 never fires on a desktop machine (chain3 deadlocked on this). Correct
 gate: memory usage threshold (training allocates GBs; desktop residual
 is ~600MB) — util% + memory < 2GB. Documented in FAILURE_CATALOG.
+
+
+## EXP19 — data-composition measurability VALIDATED on clean eval (2027-01-01)
+
+EXP17 redo with document-shuffled composition-split packs (tail holdouts
+representative — the original skew caveat fixed). 2x2 matrix, 6000 steps
+(~12 min/arm), d512/L6:
+
+| model \ holdout | reasoning | codechat |
+|---|---|---|
+| reasoning-trained | **4.175** | 6.406 |
+| codechat-trained | 5.611 | **4.925** |
+
+In-domain gaps 1.435 / 1.481 nats — each model is dramatically better on
+its own training distribution, and the measurement completes in ~12
+minutes of GPU. The EXP17 conclusion holds with representative eval:
+**sub-hour training can measure what training data does**. The data-
+iteration loop the user wants is real: change composition, train 12 min,
+read the matrix. Side observation: reasoning distribution is intrinsically
+easier to fit (train losses 4.068 vs 4.85 — reasoning text is more
+compressible/predictable than code+chat).
+
+## Interruptible training pays off immediately
+exp19 progress was monitored entirely through the rolling .ckpt files
+(step+loss readable mid-run) — no log scraping needed. 700MB per ckpt
+for the 50M model, ~3s write every 2000 steps, zero measurable slowdown.
